@@ -2,6 +2,7 @@ import asyncio
 import unittest
 from types import SimpleNamespace
 from checker_sentinel.gate import Gate, Detector
+from checker_sentinel.gate_status import summary
 
 
 class Learning(unittest.TestCase):
@@ -12,6 +13,15 @@ class Learning(unittest.TestCase):
         for t in range(60):
             d.record('burst', t)
         self.assertEqual(d.candidates(), {'regular'})
+
+    def test_round_threshold_rounds_up(self):
+        d = Detector(0, 60, 6)
+        for i in range(5):
+            d.record('five', 60 * i)
+            if i < 4:
+                d.record('four', 60 * i)
+        self.assertEqual(d.required_rounds, 5)
+        self.assertEqual(d.candidates(), {'five'})
 
     def test_fallback(self):
         g = Gate(SimpleNamespace(period=1, rounds=5, checker=[], mode='enforce'))
@@ -42,10 +52,11 @@ class LocalTCP(unittest.IsolatedAsyncioTestCase):
             return server.sockets[0].getsockname()[1]
 
         args = SimpleNamespace(period=60, rounds=5, checker=[], mode='enforce',
-                               backend='127.0.0.1', target=await listen(echo),
+                               listen='127.0.0.1', backend='127.0.0.1', target=await listen(echo),
                                capacity=10, idle=5)
         self.g = Gate(args)
         self.port = await listen(self.g.handle)
+        args.port = self.port
 
     async def query(self):
         r,w = await asyncio.open_connection('127.0.0.1', self.port)
@@ -75,6 +86,20 @@ class LocalTCP(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.query(), b'hello')
         self.assertEqual(self.g.stats['would_block'], 1)
         self.assertEqual(self.hits, 1)
+
+    async def test_snapshot_counts_relay_and_policy_decisions(self):
+        self.g.mode = 'shadow'
+        self.assertEqual(await self.query(), b'hello')
+        self.g.mode = 'enforce'
+        self.assertEqual(await self.query(), b'')
+
+        snapshot = self.g.snapshot()
+        self.assertEqual(snapshot['counts']['accepted'], 2)
+        self.assertEqual(snapshot['counts']['forwarded'], 1)
+        self.assertEqual(snapshot['counts']['would_block'], 1)
+        self.assertEqual(snapshot['counts']['blocked'], 1)
+        self.assertEqual(snapshot['bytes'], {'client_to_backend': 5, 'backend_to_client': 5})
+        self.assertIn('Allowlist threshold 4/5 rounds', summary(snapshot))
 
     async def test_disconnect_on_freeze(self):
         r,w = await asyncio.open_connection('127.0.0.1', self.port)

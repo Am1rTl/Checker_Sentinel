@@ -130,6 +130,18 @@ class MonitorTests(unittest.TestCase):
     def test_missing_tcpdump(self):
         run=subprocess.run([sys.executable,m.__file__,'--live','dummy','--service-port',str(PORT),'--tcpdump','/nonexistent/tcpdump'],capture_output=True,timeout=5)
         self.assertEqual(run.returncode,2);self.assertEqual(json.loads(run.stdout)['observation_status'],'error')
+    @unittest.skipUnless(os.name == 'posix', 'POSIX executable stub required')
+    def test_live_permission_error_reports_tcpdump_failure(self):
+        with tempfile.TemporaryDirectory() as td:
+            stub = Path(td) / 'tcpdump'
+            stub.write_text("#!/bin/sh\necho 'capture refused: Permission denied (private diagnostic)' >&2\nexit 1\n")
+            stub.chmod(0o700)
+            run = subprocess.run([sys.executable, m.__file__, '--live', 'dummy', '--service-port',
+                                  str(PORT), '--tcpdump', str(stub)], capture_output=True, text=True, timeout=5)
+            self.assertEqual(run.returncode, 2)
+            self.assertEqual(json.loads(run.stdout)['capture']['error'],
+                             'tcpdump lacks permission to capture on this interface')
+            self.assertNotIn('private diagnostic', run.stdout)
     @unittest.skipUnless(os.name=='posix','POSIX executable stub required')
     def test_live_stub_drains_stderr(self):
         with tempfile.TemporaryDirectory() as td:

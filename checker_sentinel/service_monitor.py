@@ -280,7 +280,8 @@ def live_capture(args, mon, capture):
     filt = 'tcp and (' + ' or '.join(f'port {p}' for p in sorted(set(args.service_port))) + ')'
     cmd = [args.tcpdump, '-i', args.live, '-p', '-nn', '-U', '-s', str(args.snaplen),
            '-c', str(args.max_packets), '-w', '-', filt]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            env={**os.environ, 'LC_ALL': 'C'})
     tail = bytearray()
     timed_out = threading.Event()
     def drain():
@@ -305,6 +306,8 @@ def live_capture(args, mon, capture):
     timer.start(); killer.start()
     try:
         run_stream(proc.stdout, mon, args.max_packets)
+    except CaptureError as exc:
+        capture['error'] = str(exc)
     finally:
         timer.cancel(); killer.cancel()
         if proc.poll() is None: stop()
@@ -316,12 +319,19 @@ def live_capture(args, mon, capture):
         proc.stderr.close()
         capture['tcpdump_exit_code'] = proc.returncode
         capture['time_limit_reached'] = timed_out.is_set()
-        # Keep only numeric loss counts, never arbitrary stderr in JSON.
+        # Report known diagnostics and numeric loss counts without copying stderr.
         import re
         match = re.search(rb'(\d+) packets? dropped by kernel', tail)
         if match: capture['kernel_drops'] = int(match.group(1))
         if proc.returncode != 0:
-            capture['error'] = 'tcpdump exited unsuccessfully or was forcibly stopped'
+            stderr = tail.lower()
+            if any(reason in stderr for reason in (b"don't have permission", b'permission denied',
+                                                   b'operation not permitted')):
+                capture['error'] = 'tcpdump lacks permission to capture on this interface'
+            elif b'no such device' in stderr:
+                capture['error'] = 'tcpdump could not find the requested capture interface'
+            elif 'linktype' not in mon.stats or 'error' not in capture:
+                capture['error'] = f'tcpdump exited with code {proc.returncode} before capture completed'
         elif not match:
             capture['kernel_drop_count_unavailable'] = True
 
