@@ -67,8 +67,46 @@ PACKET_SIGNALS = ('rst_packets', 'syn_retransmissions', 'syn_ack_unmatched')
 
 
 class PacketLog:
-    def __init__(self, limit):
+    def __init__(self, limit, duration):
         self.recent = collections.deque(maxlen=limit)
+        self.peers = {}
+        self.overflow = False
+        self.thresholds = {name: max(3, math.ceil(count * duration / 10))
+                           for name, count in [('new_syn', 30), ('rst_packets', 5), ('syn_retransmissions', 5)]}
+        self.burst_packets = 0
+
+    def observe(self, ts, service, incoming, packet, signal):
+        port = service.port if isinstance(service, Service) else service
+        if incoming and isinstance(service, Service) and service.direction == 'inbound':
+            signal = self.record_peer(service, packet, signal)
+        self.recent.append((ts, port, incoming, packet, signal))
+
+    def record_peer(self, service, packet, signal):
+        if signal is None and packet.flags & 0x12 != 2:
+            return
+        key = (packet.src, service)
+        if key not in self.peers and len(self.peers) >= 4096:
+            self.overflow = True
+            return signal
+        if key not in self.peers:
+            self.peers[key] = collections.Counter()
+        counts = self.peers[key]
+        counts[signal or 'new_syn'] += 1
+        if signal is None and counts['new_syn'] >= self.thresholds['new_syn']:
+            self.burst_packets += 1
+            return 'syn_burst'
+        return signal
+
+    def indicators(self):
+        rows = []
+        for (src, service), counts in self.peers.items():
+            for name, count in counts.items():
+                threshold = self.thresholds.get(name)
+                rows.append(dict(source=str(ipaddress.ip_address(src)), destination=service.address,
+                                 port=service.port, signal=name, count=count, threshold=threshold,
+                                 eligible=threshold is not None and count >= threshold))
+        rows.sort(key=lambda row: (row['eligible'], row['signal'] != 'new_syn', row['count']), reverse=True)
+        return rows[:100]
 
     def report(self, services, stats, capture):
         packets = sum(service['packets'] for service in services)
@@ -79,7 +117,11 @@ class PacketLog:
         return {
             'limit': self.recent.maxlen,
             'packets': packets,
-            'flagged_packets': flagged,
+            'flagged_packets': flagged + self.burst_packets,
+            'signals': {name: sum(row[name] for row in services) for name in PACKET_SIGNALS}
+                       | {'syn_burst': self.burst_packets},
+            'thresholds': self.thresholds,
+            'indicators': self.indicators(),
             'packets_per_second': round(packets / elapsed, 2) if elapsed else None,
             'items': [
                 {
@@ -253,12 +295,12 @@ class Profile:
 class Monitor:
     """Bounded TCP service aggregation with an optional packet header log."""
     def __init__(self, ports, max_flows=10000, max_samples=4096, pending_timeout=60, local_ips=(),
-                 scope=None, profiles=None, packet_log_limit=0):
+                 scope=None, profiles=None, packet_log_limit=0, duration=10):
         self.ports = set(ports)
         self.local_ips = {ipaddress.ip_address(a).packed for a in local_ips}
         self.scope = scope
         self.profiles = profiles or {}
-        self.packet_log = PacketLog(packet_log_limit) if packet_log_limit else None
+        self.packet_log = PacketLog(packet_log_limit, duration) if packet_log_limit else None
         self.max_flows, self.max_samples = max_flows, max_samples
         self.timeout = pending_timeout
         self.pending = collections.OrderedDict()
@@ -316,8 +358,7 @@ class Monitor:
         m['payload_captured_bytes'] += p.payload_captured
         signal = self.observe_tcp(p, service, toward_server, ts)
         if self.packet_log is not None:
-            port = service.port if isinstance(service, Service) else service
-            self.packet_log.recent.append((ts, port, incoming, p, signal))
+            self.packet_log.observe(ts, service, incoming, p, signal)
 
     def observe_tcp(self, p, service, toward_server, ts):
         m = self.services[service]
@@ -381,6 +422,8 @@ class Monitor:
             services.append(m)
         s = dict(self.stats, ignored=dict(self.stats['ignored']))
         warnings = []
+        if self.packet_log and self.packet_log.overflow:
+            warnings.append('per-source observation limit reached')
         if s['packet_limit_reached']: warnings.append('packet limit reached; observation may be partial')
         if s['capture_truncated_packets']: warnings.append('snaplen truncated some packets; wire byte counters are header estimates')
         if s['timestamp_regressions']: warnings.append('capture timestamps are not monotonic')
@@ -414,6 +457,8 @@ def live_capture(args, mon, capture):
     if filt is None:
         capture['scope_empty'] = True
         return
+    if mon.scope and mon.scope.selected_port:
+        filt = f'({filt}) and port {mon.scope.selected_port}'
     cmd = [args.tcpdump, '-i', args.live, '-p', '-nn', '-U', '-s', str(args.snaplen),
            '-c', str(args.max_packets), '-w', '-', filt]
     started = time.monotonic()
@@ -540,11 +585,16 @@ def collect_report(args, profiles, previous_scope):
         try:
             scope = discover(args.live, args.local_ip, args.exclude_net, args.exclude_port,
                              args.egress, args.max_flows)
+            scope.selected_port = getattr(args, 'selected_port', None)
+            if scope.selected_port:
+                scope.listeners = {key: value for key, value in scope.listeners.items()
+                                   if value.port == scope.selected_port}
             scope.retain_egress_flows(previous_scope, time.time())
         except ScopeError as exc:
             capture['error'] = str(exc)
     mon = Monitor(args.service_port, args.max_flows, args.max_samples, args.pending_timeout,
-                  args.local_ip, scope=scope, profiles=profiles, packet_log_limit=args.packet_log)
+                  args.local_ip, scope=scope, profiles=profiles, packet_log_limit=args.packet_log,
+                  duration=args.duration)
     if 'error' not in capture:
         try:
             if args.live:
@@ -626,7 +676,12 @@ def run_capture(a, profiles, *, on_report=None):
     try:
         while True:
             started = time.monotonic()
+            controls = getattr(a, 'controls', None)
+            if controls:
+                a.live, a.selected_port = controls.selection()
             report, scope = collect_report(a, profiles, scope)
+            if controls:
+                controls.publish(report)
             if a.json_path:
                 try: atomic_json(a.json_path, report)
                 except OSError as exc:

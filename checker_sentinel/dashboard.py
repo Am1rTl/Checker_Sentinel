@@ -4,6 +4,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,6 +12,7 @@ from importlib.resources import files
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .auto_scope import ScopeError
 from .service_monitor import bounded
 
 
@@ -64,6 +66,7 @@ def snapshot(path, kind, key):
 class DashboardServer(ThreadingHTTPServer):
     def __init__(self, port, sources):
         self.sources = sources
+        self.controls = None
         web = files('checker_sentinel.web')
         self.assets = {url: (web.joinpath(name).read_bytes(), mime) for url, (name, mime) in ASSETS.items()}
         super().__init__((ADDRESS, port), DashboardHandler)
@@ -71,6 +74,39 @@ class DashboardServer(ThreadingHTTPServer):
 
 class DashboardHandler(BaseHTTPRequestHandler):
     timeout = 5
+
+    def do_POST(self):
+        controls = self.server.controls
+        if not controls or self.path != '/api/control':
+            self.send_error(501)
+            return
+        host = self.headers.get('Host', '')
+        if (not LOCAL_HOST.fullmatch(host) or self.headers.get('Origin') != 'http://' + host
+                or self.headers.get('Content-Type') != 'application/json'
+                or self.headers.get('X-Sentinel') != 'watch'):
+            self.send_error(403)
+            return
+        try:
+            size = int(self.headers.get('Content-Length', '0'))
+            if not 0 < size <= 2048:
+                raise ValueError('Некорректный размер запроса')
+            request = json.loads(self.rfile.read(size))
+            if not isinstance(request, dict):
+                raise ValueError('Ожидался объект')
+            controls.change(request)
+        except ValueError as exc:
+            self.send_response(400)
+            body = json.dumps({'error': str(exc)}).encode()
+        except (OSError, subprocess.SubprocessError, ScopeError):
+            self.send_response(503)
+            body = json.dumps({'error': 'Проверьте доступ к nftables и сетевым интерфейсам'}).encode()
+        else:
+            self.send_response(200)
+            body = b'{}'
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_GET(self):
         hosts = self.headers.get_all('Host') or []
@@ -87,7 +123,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         if target.path == '/api/snapshots':
             reports = [snapshot(path, kind, key) for key, (kind, path) in enumerate(self.server.sources)]
-            body = json.dumps({'sources': reports}, allow_nan=False).encode('utf-8')
+            data = {'sources': reports}
+            if self.server.controls:
+                data['controls'] = self.server.controls.state()
+            body = json.dumps(data, allow_nan=False).encode('utf-8')
             mime = 'application/json; charset=utf-8'
         elif target.path in self.server.assets:
             body, mime = self.server.assets[target.path]

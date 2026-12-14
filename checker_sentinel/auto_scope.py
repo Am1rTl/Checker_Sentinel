@@ -101,6 +101,7 @@ class AutoScope:
     def __init__(self, interface, addresses, local_addresses, endpoints, *,
                  excluded_nets=(), excluded_ports=(), egress=False, flow_limit=10000):
         self.interface = interface
+        self.selected_port = None
         self.addresses = {address.packed for address in addresses}
         self.local = {address.packed for address in local_addresses}
         self.excluded_nets = tuple(excluded_nets)
@@ -143,6 +144,7 @@ class AutoScope:
     def metadata(self):
         return {
             'mode': 'auto', 'interface': self.interface,
+            'selected_port': self.selected_port,
             'local_addresses': [str(a) for a in _ordered(ipaddress.ip_address(p) for p in self.addresses)],
             'listener_count': len(self.listeners), 'egress': self.egress,
             'excluded_networks': [str(net) for net in self.excluded_nets],
@@ -181,6 +183,8 @@ class AutoScope:
         syn = bool(packet.flags & 0x02) and not bool(packet.flags & 0x10)
         flow = local, local_port, peer, peer_port
         listener = self.listeners.get((local, local_port))
+        if self.selected_port and listener is None and peer_port != self.selected_port:
+            return None, 'outside_capture_scope'
         if incoming and syn:
             if listener is not None:
                 self.flows.pop(flow, None)

@@ -47,6 +47,8 @@ const profileRules = {
   rst_percent: ['max_rst_percent', '≤', '%'],
 };
 const packetSignals = {
+  new_syn: 'Новые SYN',
+  syn_burst: 'Всплеск SYN',
   rst_packets: 'Сброс TCP',
   syn_retransmissions: 'Повторный SYN',
   syn_ack_unmatched: 'SYN/ACK без исходного SYN',
@@ -335,7 +337,7 @@ function renderPackets() {
       textCell(lookup(packetDirections, packet.direction, '—')),
       textCell(endpoint(packet.source), 'mono'), textCell(endpoint(packet.destination), 'mono'),
       textCell(flags || '—', 'mono'), textCell(format(packet.ip_bytes), 'mono'), score,
-      textCell(lookup(packetSignals, packet.signal, '—')));
+      textCell(lookup(packetSignals, packet.signal, 'Без признаков'), 'muted'));
     return row;
   }));
   get('packet-count').textContent = rows.length ? `${format(visible.length)} из ${format(rows.length)}` : '';
@@ -346,10 +348,152 @@ function renderPackets() {
   else empty.textContent = 'В последнем окне захвата не было TCP-пакетов выбранных сервисов.';
 }
 
+const windows = new Map();
+const packetWindow = get('packet-window');
+let latestMonitors = [];
+
+let editing = false;
+let operation;
+
+async function change(request) {
+  const response = await fetch('/api/control', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', 'X-Sentinel': 'watch'},
+    body: JSON.stringify(request),
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || 'Ошибка управления');
+}
+
+get('capture-form').addEventListener('input', () => { editing = true; });
+get('capture-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const port = get('capture-port').value;
+  try {
+    await change({action: 'select', interface: get('capture-interface').value || 'any', port: port ? Number(port) : null});
+    editing = false;
+    packetWindow.value = '';
+    packetService.value = '';
+    get('action-feedback').textContent = 'Источник выбран. Новый отчёт появится после следующего окна.';
+  } catch (error) {
+    get('action-feedback').textContent = error.message;
+  }
+});
+
+function blockButton(item, id, action) {
+  const blocking = action === 'block';
+  const label = blocking ? 'Заблокировать' : 'Снять блокировку';
+  const button = node('button', blocking ? 'block' : '', label);
+  button.onclick = () => {
+    operation = {action, id};
+    get('block-title').textContent = label;
+    const target = endpoint({address: item.destination, port: item.port});
+    const reason = lookup(packetSignals, item.signal, 'TCP') + ' · ' + item.count + ' / ' + item.threshold;
+    get('block-detail').textContent = reason + '. ' + (blocking
+      ? 'На 60 секунд отклонить новые TCP-подключения с ' + item.source + ' к ' + target + '? Это затронет всех клиентов за этим IP.'
+      : 'Разрешить новые подключения с ' + item.source + ' к ' + target + '?');
+    get('apply-block').textContent = label;
+    get('operator-key').value = '';
+    get('block-error').textContent = '';
+    get('block-confirm').showModal();
+  };
+  return button;
+}
+
+get('cancel-block').onclick = () => get('block-confirm').close();
+get('block-confirm').onclose = () => { get('operator-key').value = ''; };
+get('block-form').onsubmit = async event => {
+  event.preventDefault();
+  get('apply-block').disabled = true;
+  try {
+    await change({...operation, key: get('operator-key').value});
+    get('block-confirm').close();
+    get('action-feedback').textContent = operation.action === 'block' ? 'Блокировка включена на 60 секунд.' : 'Блокировка снята.';
+  } catch (error) {
+    get('block-error').textContent = error.message;
+  } finally {
+    get('apply-block').disabled = false;
+  }
+};
+
+function renderIndicators(monitors, controls) {
+  const form = get('capture-form');
+  form.hidden = !controls;
+  const data = monitors[0]?.data;
+  const scope = data?.capture.scope;
+  const logs = monitors.map(report => report.data.packet_log).filter(Boolean);
+  if (controls) {
+    options(get('capture-interface'), 'Все интерфейсы', controls.interfaces.filter(name => name !== 'any').map(name => [name, name]));
+    if (!editing) {
+      get('capture-interface').value = controls.interface === 'any' ? '' : controls.interface;
+      get('capture-port').value = controls.port ?? '';
+    }
+    const ports = new Set(records(data?.services).map(service => service.port).filter(numeric));
+    get('known-ports').replaceChildren(...Array.from(ports, port => new Option(String(port))));
+    const current = scope && controls.interface === scope.interface && controls.port === scope.selected_port;
+    if (current && get('action-feedback').textContent.startsWith('Источник выбран')) {
+      get('action-feedback').textContent = '';
+    }
+    get('capture-current').textContent = scope ? 'В отчёте · ' + scope.interface + ' · ' + (scope.selected_port || 'все порты') : 'Идёт захват';
+    get('active-blocks').replaceChildren(...controls.active.map(item => {
+      const row = node('div', 'filters');
+      row.append(node('span', 'mono', item.source + ' → ' + endpoint({address:item.destination, port:item.port}) + ' · ' + item.remaining + ' с'),
+                 blockButton(item, item.id, 'unblock'));
+      return row;
+    }));
+  }
+  const metrics = ['rst_packets', 'syn_retransmissions', 'syn_ack_unmatched', 'syn_burst'];
+  get('signal-summary').textContent = logs.some(log => log.signals)
+    ? metrics.map(name => packetSignals[name] + ' ' + format(logs.reduce((sum, log) => sum + (log.signals?.[name] || 0), 0))).join(' · ')
+    : 'В этом отчёте нет сводки признаков.';
+  const limits = logs[0]?.thresholds;
+  const policy = controls?.allow_ports.length
+    ? 'Ручная блокировка новых соединений на 60 с · порты ' + controls.allow_ports.join(', ') + '. Порог считается по IP и сервису. Повторы возможны при потерях сети.'
+    : 'Только наблюдение. Для ручной блокировки нужны --allow-block-port и --control-key.';
+  get('block-policy').textContent = limits
+    ? policy + ' За окно · SYN ≥ ' + limits.new_syn + ', RST ≥ ' + limits.rst_packets + ', повторы SYN ≥ ' + limits.syn_retransmissions + '.'
+    : policy;
+  const signals = logs.flatMap(log => records(log.indicators));
+  const rows = signals.map(item => {
+    const row = node('tr');
+    const action = node('td');
+    const candidate = Object.entries(controls?.candidates || {}).find(([, other]) =>
+      ['source', 'destination', 'port', 'signal', 'count'].every(field => item[field] === other[field]));
+    const active = controls?.active.some(other =>
+      ['source', 'destination', 'port'].every(field => item[field] === other[field]));
+    if (active) action.textContent = 'Заблокировано';
+    else if (candidate) action.append(blockButton(item, candidate[0], 'block'));
+    else if (item.eligible) action.textContent = 'Только наблюдение';
+    else action.textContent = item.threshold ? 'Ниже порога' : 'Диагностика';
+    row.append(textCell(item.source, 'mono'), textCell(endpoint({address:item.destination, port:item.port}), 'mono'),
+      textCell(lookup(packetSignals, item.signal, 'TCP')), textCell(item.count + ' / ' + (item.threshold ?? '—'), item.eligible ? 'threshold-signal' : 'mono'), action);
+    return row;
+  });
+  get('signal-rows').replaceChildren(...rows);
+  get('signal-empty').hidden = rows.length > 0;
+  get('signal-empty').textContent = 'Нет входящих SYN, сбросов или повторов для обнаруженных сервисов за окно.';
+}
+
 function updatePacketLogs(monitorReports) {
+  latestMonitors = monitorReports;
+  if (monitorReports.length === 1 && monitorReports[0].data.packet_log && monitorReports[0].data.updated_at) {
+    const key = monitorReports[0].data.updated_at;
+    windows.set(key, monitorReports);
+    while (windows.size > 6) windows.delete(windows.keys().next().value);
+  }
+  options(packetWindow, 'Последнее', [...windows.keys()].reverse().map(key => [key, stamp(key).textContent]));
+  showWindow();
+}
+
+function showWindow() {
+  const monitorReports = windows.get(packetWindow.value) || latestMonitors;
   packetLogs = monitorReports.filter(source => source.data.packet_log && Array.isArray(source.data.packet_log.items))
     .map(source => ({name: source.name, log: source.data.packet_log}));
   const ports = new Set(packetLogs.flatMap(({log}) => records(log.items).map(packet => packet.service_port)).filter(numeric));
+  for (const source of monitorReports) {
+    for (const service of records(source.data.services)) if (numeric(service.port)) ports.add(service.port);
+  }
+  if (packetService.value) ports.add(Number(packetService.value));
   options(packetService, 'Все порты', [...ports].sort((a, b) => a - b).map(port => [String(port), String(port)]));
   get('packet-rates').replaceChildren(...packetLogs.map(({name, log}) => node('p', '',
     `${packetLogs.length > 1 ? name + ' · ' : ''}${format(log.packets_per_second)} пак./с за окно · ` +
@@ -415,6 +559,7 @@ function render(sources) {
 options(eventAction, 'Все решения', Object.entries(eventLabels).map(([key, [label]]) => [key, label]));
 eventService.addEventListener('change', renderEvents);
 eventAction.addEventListener('change', renderEvents);
+packetWindow.addEventListener('change', showWindow);
 packetService.addEventListener('change', renderPackets);
 packetDirection.addEventListener('change', renderPackets);
 packetScore.addEventListener('change', renderPackets);
@@ -426,9 +571,10 @@ async function poll() {
   try {
     const response = await fetch('/api/snapshots', {cache: 'no-store', signal: controller.signal});
     if (!response.ok) throw new Error('HTTP error');
-    const {sources} = await response.json();
+    const {sources, controls} = await response.json();
     if (!Array.isArray(sources)) throw new Error('Unexpected API result');
     render(sources);
+    renderIndicators(sources.filter(source => source.state === 'ok' && source.kind === 'monitor'), controls);
     const issue = sources.some(source => source.state !== 'ok' || stale(source));
     indicator.textContent = issue ? 'Проверьте отчёты' : 'Связь с панелью';
     indicator.className = `connection ${issue ? 'warn' : 'good'}`;

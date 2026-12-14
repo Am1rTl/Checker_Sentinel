@@ -132,7 +132,7 @@ tbody tr:hover { background: #192532; }
 .filter-count { margin-left: auto; }
 .filters { justify-content: flex-start; padding: 13px 15px; flex-wrap: wrap; }
 .filters label { font-size: 13px; color: var(--muted); }
-select {
+select, input, button {
   max-width: 100%;
   color: var(--text);
   background: var(--panel-subtle);
@@ -143,6 +143,17 @@ select {
   font-size: 13px;
 }
 .empty-state { color: var(--muted); padding: 18px; }
+button { cursor: pointer; color: var(--accent); }
+button:hover { border-color: var(--accent); }
+button.block { color: var(--danger); }
+#capture-port { width: 126px; }
+#signal-rows td { padding-block: 8px; }
+#action-feedback, #active-blocks { color: var(--accent); }
+#block-error { color: var(--danger); }
+.journal-heading { padding-bottom: 12px; }
+dialog { max-width: min(440px, 94vw); border-radius: 12px; color: var(--text); background: var(--panel); border: 1px solid var(--border); }
+dialog::backdrop { background: #050b12bb; }
+#block-form { display: grid; gap: 12px; padding: 8px; }
 
 @media (max-width: 720px) {
   .topbar { gap: 10px 18px; padding-inline: 16px; flex-wrap: wrap; }

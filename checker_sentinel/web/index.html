@@ -54,13 +54,52 @@
           <h2 id="decision-heading">Пакеты и решения</h2>
         </div>
       </header>
+      <div class="panel journal">
+        <form id="capture-form" hidden>
+          <div class="filters">
+            <label for="capture-interface">Интерфейс</label>
+            <select id="capture-interface"></select>
+            <label for="capture-port">TCP-порт</label>
+            <input id="capture-port" type="number" min="1" max="65535" placeholder="Все порты" list="known-ports">
+            <datalist id="known-ports"></datalist>
+            <button type="submit">Применить к захвату</button>
+            <span class="muted small" id="capture-current"></span>
+          </div>
+        </form>
+        <div class="journal-heading">
+          <h3>Признаки за последнее окно</h3>
+          <p id="signal-summary" class="small muted"></p>
+          <p id="block-policy" class="small muted"></p>
+          <p id="action-feedback" role="status"></p>
+        </div>
+        <div id="active-blocks"></div>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>Источник</th><th>Сервис</th><th>Признак</th><th>События / порог</th><th>Действие</th></tr></thead>
+            <tbody id="signal-rows"></tbody>
+          </table>
+        </div>
+        <p id="signal-empty" class="empty-state">Ожидаем данные захвата.</p>
+      </div>
+      <dialog id="block-confirm">
+        <form id="block-form">
+          <h3 id="block-title"></h3>
+          <p id="block-detail"></p>
+          <label for="operator-key">Ключ управления</label>
+          <input id="operator-key" type="password" required autocomplete="off">
+          <p role="alert" id="block-error"></p>
+          <div><button type="button" id="cancel-block">Отмена</button> <button type="submit" id="apply-block"></button></div>
+        </form>
+      </dialog>
       <div class="panel journal" aria-labelledby="packet-heading">
         <div class="journal-heading">
           <h3 id="packet-heading">Наблюдаемые TCP-пакеты</h3>
-          <p class="small muted">Скор 1 отмечает RST, повторный SYN или SYN/ACK без наблюдавшегося SYN. Скор 0 означает отсутствие этих признаков.</p>
+          <p class="small muted">Скор 1 отмечает RST, повторный SYN, SYN/ACK без пары или SYN с момента достижения порога. При скоре 0 в заголовке нет этих признаков. Содержимое HTTP не анализируется.</p>
           <div id="packet-rates" class="small muted" aria-label="Скорость пакетов"></div>
         </div>
         <div class="filters">
+          <label for="packet-window">Окно</label>
+          <select id="packet-window"><option value="">Последнее</option></select>
           <label for="packet-service">Порт сервиса</label>
           <select id="packet-service"><option value="">Все порты</option></select>
           <label for="packet-direction">Направление</label>

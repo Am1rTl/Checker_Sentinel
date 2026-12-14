@@ -1,5 +1,6 @@
 """Run live TCP monitoring and its local dashboard in one session."""
 import argparse
+import shutil
 import sys
 import tempfile
 import threading
@@ -7,6 +8,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from . import dashboard, service_monitor
+from .controls import WatchControls
 
 
 def print_window(report):
@@ -33,9 +35,29 @@ def main(argv=None):
                         help='keep the latest JSON report at this path')
     parser.add_argument('--gate', action='append', type=Path, default=[], metavar='PATH',
                         help='display an existing gate snapshot; repeat for multiple listeners')
+    parser.add_argument('--focus-port', type=service_monitor.bounded(1, 65535),
+                        help='initial port selection in discovery mode')
+    parser.add_argument('--allow-block-port', type=service_monitor.bounded(1, 65535),
+                        action='append', default=[], help='allow temporary manual blocks on this TCP service')
+    parser.add_argument('--control-key', type=Path, help='private file with an operator key for manual blocks')
     parser.set_defaults(pcap=None, repeat=True, packet_log=200)
     args = parser.parse_args(argv)
     args.auto = not args.service_port
+    if not args.auto and (args.focus_port or args.allow_block_port):
+        parser.error('interactive controls require automatic discovery')
+    if args.focus_port in args.exclude_port:
+        parser.error('cannot focus on an excluded port')
+    if 22 in args.allow_block_port or args.port in args.allow_block_port:
+        parser.error('SSH and dashboard ports are protected')
+    key = None
+    if args.allow_block_port:
+        if not args.control_key or not shutil.which('nft'):
+            parser.error('manual blocks require nft and --control-key')
+        if not args.control_key.is_file() or args.control_key.stat().st_mode & 0o077:
+            parser.error('the operator key must be a private regular file (0600)')
+        key = args.control_key.read_bytes().strip()
+        if len(key) < 24 or len(key) > 256 or not key.isascii():
+            parser.error('use an ASCII operator key of 24 to 256 bytes')
     if not args.live:
         parser.error('specify a nonempty capture interface')
     gates = list(dict.fromkeys(args.gate))
@@ -53,6 +75,9 @@ def main(argv=None):
         profiles = service_monitor.validate_options(parser, args)
         sources = [('monitor', args.json_path)] + [('gate', path) for path in gates]
         server = stack.enter_context(dashboard.DashboardServer(args.port, sources))
+        if args.auto:
+            args.controls = server.controls = WatchControls(args, key)
+            stack.callback(args.controls.blocks.close)
         thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.1},
                                   name='sentinel-dashboard')
         thread.start()
