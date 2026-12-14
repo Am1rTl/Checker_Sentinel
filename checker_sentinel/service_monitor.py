@@ -17,7 +17,14 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+from datetime import datetime, timezone
 from pathlib import Path
+
+if __package__:
+    from .auto_scope import ScopeError, Service, discover
+else:
+    from auto_scope import ScopeError, Service, discover
 
 VERSION = "3.1.0"
 MAGIC = {b'\xd4\xc3\xb2\xa1': ('<', 10**6), b'\xa1\xb2\xc3\xd4': ('>', 10**6),
@@ -27,6 +34,17 @@ MAX_RECORD = 262144
 
 class CaptureError(Exception):
     pass
+
+
+class CaptureTerminated(KeyboardInterrupt):
+    pass
+
+
+def terminate_capture(signum, frame):
+    # One signal is enough to start cleanup and reap the tcpdump subprocess.
+    signal.signal(signum, signal.SIG_IGN)
+    raise CaptureTerminated
+
 
 @dataclasses.dataclass(slots=True)
 class Packet:
@@ -140,7 +158,7 @@ def decode(link, frame):
 class Pending:
     ts: float
     seq: int
-    port: int
+    service: int | Service
     last_seen: float
     retried: bool = False
 
@@ -161,16 +179,53 @@ def quantiles(samples):
             'p95': round(ordered[max(0, math.ceil(len(ordered)*.95)-1)], 3)}
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class Profile:
+    min_syn: int
+    min_ack_percent: float | None
+    max_p95_ms: float | None
+    max_rst_percent: float | None
+
+    def apply(self, service):
+        attempts = service['syn_attempts_observed']
+        timing = service['syn_to_syn_ack_ms']
+        packets = service['packets']
+        service['profile'] = dataclasses.asdict(self)
+        observations = service['profile_observations'] = {}
+        anomalies = service['anomalies'] = []
+
+        def check(metric, value, samples, threshold, comparison):
+            if threshold is None:
+                return
+            ready = samples >= self.min_syn and value is not None
+            observations[metric] = {'value': value if ready else None, 'samples': samples,
+                                    'status': 'observed' if ready else 'insufficient_samples'}
+            if ready and (value < threshold if comparison == 'below' else value > threshold):
+                anomalies.append(dict(metric=metric, value=round(value, 3), threshold=threshold,
+                                      comparison=comparison))
+
+        check('syn_ack_percent', 100 * service['syn_ack_matched'] / attempts if attempts else None,
+              attempts, self.min_ack_percent, 'below')
+        check('syn_ack_p95_ms', timing['p95'] if timing else None,
+              timing['n'] if timing else 0, self.max_p95_ms, 'above')
+        check('rst_percent', 100 * service['rst_packets'] / packets if packets else None,
+              attempts, self.max_rst_percent, 'above')
+
+
 class Monitor:
     """Bounded service aggregation; no source identities or payload in output."""
-    def __init__(self, ports, max_flows=10000, max_samples=4096, pending_timeout=60, local_ips=()):
+    def __init__(self, ports, max_flows=10000, max_samples=4096, pending_timeout=60, local_ips=(),
+                 scope=None, profiles=None):
         self.ports = set(ports)
         self.local_ips = {ipaddress.ip_address(a).packed for a in local_ips}
+        self.scope = scope
+        self.profiles = profiles or {}
         self.max_flows, self.max_samples = max_flows, max_samples
         self.timeout = pending_timeout
         self.pending = collections.OrderedDict()
-        self.services = {p: new_service() for p in sorted(ports)}
-        self.samples = {p: [] for p in ports}
+        services = scope.listeners.values() if scope else sorted(self.ports)
+        self.services = {service: new_service() for service in services}
+        self.samples = {service: [] for service in self.services}
         self.stats = {'records': 0, 'capture_truncated_packets': 0, 'captured_bytes': 0,
                       'wire_bytes': 0, 'decoded_tcp': 0, 'packet_limit_reached': False,
                       'ignored': collections.Counter(), 'timestamp_regressions': 0,
@@ -182,7 +237,7 @@ class Monitor:
             key, p = next(iter(self.pending.items()))
             if now-p.last_seen < self.timeout: break
             self.pending.pop(key)
-            self.services[p.port]['pending_expired'] += 1
+            self.services[p.service]['pending_expired'] += 1
 
     def feed(self, ts, link, frame):
         s = self.stats
@@ -197,13 +252,24 @@ class Monitor:
             s['ignored'][reason] += 1
             return
         s['decoded_tcp'] += 1
-        src_service = p.sport in self.ports and (not self.local_ips or p.src in self.local_ips)
-        dst_service = p.dport in self.ports and (not self.local_ips or p.dst in self.local_ips)
-        if src_service == dst_service:
-            s['ignored']['ambiguous_service' if src_service else 'other_port'] += 1
-            return
-        incoming, port = dst_service, p.dport if dst_service else p.sport
-        m = self.services[port]
+        if self.scope:
+            match, reason = self.scope.classify(p, self.watermark)
+            if match is None:
+                s['ignored'][reason] += 1
+                return
+            service, incoming, toward_server = match
+            if service not in self.services:
+                self.services[service] = new_service()
+                self.samples[service] = []
+        else:
+            src_service = p.sport in self.ports and (not self.local_ips or p.src in self.local_ips)
+            dst_service = p.dport in self.ports and (not self.local_ips or p.dst in self.local_ips)
+            if src_service == dst_service:
+                s['ignored']['ambiguous_service' if src_service else 'other_port'] += 1
+                return
+            incoming = toward_server = dst_service
+            service = p.dport if dst_service else p.sport
+        m = self.services[service]
         m['packets'] += 1
         m[f'ipv{p.family}_packets'] += 1
         m['incoming_packets' if incoming else 'outgoing_packets'] += 1
@@ -212,11 +278,11 @@ class Monitor:
         syn, ack, rst, fin = (bool(p.flags & x) for x in (2, 16, 4, 1))
         m['rst_packets'] += int(rst)
         m['fin_packets'] += int(fin)
-        key = (p.src, p.sport, p.dst, p.dport) if incoming else (p.dst, p.dport, p.src, p.sport)
+        key = (p.src, p.sport, p.dst, p.dport) if toward_server else (p.dst, p.dport, p.src, p.sport)
         if rst:
             self.pending.pop(key, None)
             return
-        if incoming and syn and not ack:
+        if toward_server and syn and not ack:
             prev = self.pending.get(key)
             if prev is not None and prev.seq == p.seq:
                 m['syn_retransmissions'] += 1
@@ -226,14 +292,14 @@ class Monitor:
                 return
             if prev is not None:
                 self.pending.pop(key)
-                self.services[prev.port]['pending_evicted'] += 1
+                self.services[prev.service]['pending_evicted'] += 1
             if len(self.pending) >= self.max_flows:
                 _, evicted = self.pending.popitem(last=False)
-                self.services[evicted.port]['pending_evicted'] += 1
-            self.pending[key] = Pending(ts, p.seq, port, self.watermark)
+                self.services[evicted.service]['pending_evicted'] += 1
+            self.pending[key] = Pending(ts, p.seq, service, self.watermark)
             m['syn_attempts_observed'] += 1
             s['peak_pending'] = max(s['peak_pending'], len(self.pending))
-        elif not incoming and syn and ack:
+        elif not toward_server and syn and ack:
             prev = self.pending.get(key)
             if prev is None or p.ack != (prev.seq+1) % (2**32) or ts < prev.ts:
                 m['syn_ack_unmatched'] += 1
@@ -241,17 +307,31 @@ class Monitor:
             self.pending.pop(key)
             m['syn_ack_matched'] += 1
             # This interval is observed at the tap, not network RTT.
-            if not prev.retried and len(self.samples[port]) < self.max_samples:
-                self.samples[port].append((ts-prev.ts)*1000)
+            if not prev.retried and len(self.samples[service]) < self.max_samples:
+                self.samples[service].append((ts-prev.ts)*1000)
             else:
                 m['timing_samples_omitted'] += 1
 
     def report(self, capture):
-        pending = collections.Counter(p.port for p in self.pending.values())
+        pending = collections.Counter(p.service for p in self.pending.values())
         services = []
-        for port, source in self.services.items():
-            m = dict(source, port=port, pending_at_end=pending[port])
-            m['syn_to_syn_ack_ms'] = quantiles(self.samples[port])
+        entries = self.services.items()
+        if self.scope:
+            capture['scope'] = self.scope.metadata()
+            entries = sorted(entries, key=lambda row: (row[0].direction, row[0].port, row[0].address or ''))
+        for service, source in entries:
+            direction = 'inbound'
+            if isinstance(service, Service):
+                direction = service.direction
+                m = dict(source, port=service.port, direction=direction, pending_at_end=pending[service])
+                if service.address is not None:
+                    m['address'] = service.address
+            else:
+                m = dict(source, port=service, pending_at_end=pending[service])
+            m['syn_to_syn_ack_ms'] = quantiles(self.samples[service])
+            profile = self.profiles.get((direction, m['port']), self.profiles.get((None, m['port'])))
+            if profile:
+                profile.apply(m)
             services.append(m)
         s = dict(self.stats, ignored=dict(self.stats['ignored']))
         warnings = []
@@ -263,8 +343,11 @@ class Monitor:
         if capture.get('kernel_drop_count_unavailable'): warnings.append('kernel drop count unavailable')
         if any(m['pending_evicted'] for m in services): warnings.append('pending state limit or tuple reuse caused evictions')
         if any(m['timing_samples_omitted'] for m in services): warnings.append('latency samples omitted after retransmissions or sample cap')
+        if s['ignored'].get('egress_service_limit') or (self.scope and self.scope.egress_evicted):
+            warnings.append('egress service or flow capacity reached; observation is partial')
         if not any(m['packets'] for m in services): warnings.append('no unambiguous configured service packets observed')
         return {'schema_version': 2, 'version': VERSION, 'capture': capture, 'stats': s,
+                'updated_at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
                 'services': services, 'warnings': warnings,
                 'observation_status': 'error' if capture.get('error') else ('limited' if warnings else 'observed'),
                 'interpretation': 'Observed TCP transport only; not application availability, identity or SLA. No packet payload is retained.'}
@@ -277,7 +360,11 @@ def run_stream(stream, mon, max_packets):
 
 def live_capture(args, mon, capture):
     # No shell, promiscuous mode, DNS, on-disk PCAP, or system configuration changes.
-    filt = 'tcp and (' + ' or '.join(f'port {p}' for p in sorted(set(args.service_port))) + ')'
+    filt = (mon.scope.capture_filter if mon.scope else
+            'tcp and (' + ' or '.join(f'port {p}' for p in sorted(set(args.service_port))) + ')')
+    if filt is None:
+        capture['scope_empty'] = True
+        return
     cmd = [args.tcpdump, '-i', args.live, '-p', '-nn', '-U', '-s', str(args.snaplen),
            '-c', str(args.max_packets), '-w', '-', filt]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -300,11 +387,11 @@ def live_capture(args, mon, capture):
         if proc.poll() is None:
             with contextlib.suppress(ProcessLookupError): proc.kill()
     thread = threading.Thread(target=drain, daemon=True)
-    thread.start()
     timer = threading.Timer(args.duration, deadline)
     killer = threading.Timer(args.duration+3, force_stop)
-    timer.start(); killer.start()
     try:
+        thread.start()
+        timer.start(); killer.start()
         run_stream(proc.stdout, mon, args.max_packets)
     except CaptureError as exc:
         capture['error'] = str(exc)
@@ -315,7 +402,8 @@ def live_capture(args, mon, capture):
         except subprocess.TimeoutExpired:
             proc.kill(); proc.wait(timeout=3)
         proc.stdout.close()
-        thread.join(timeout=3)
+        if thread.ident is not None:
+            thread.join(timeout=3)
         proc.stderr.close()
         capture['tcpdump_exit_code'] = proc.returncode
         capture['time_limit_reached'] = timed_out.is_set()
@@ -357,12 +445,100 @@ def bounded(lo, hi):
     return validate
 
 
+def parse_profile(value):
+    fields = value.split(':')
+    direction = fields.pop(0) if len(fields) == 6 else None
+    error = ('expected [inbound:|outbound:]PORT:MIN_SAMPLES:MIN_ACK_PERCENT:'
+             'MAX_P95_MS:MAX_RST_PERCENT; use - to disable a threshold')
+    if len(fields) != 5 or direction not in (None, 'inbound', 'outbound'):
+        raise argparse.ArgumentTypeError(error)
+    try:
+        port = bounded(1, 65535)(fields[0])
+        minimum = bounded(1, 100000)(fields[1])
+        thresholds = [None if field == '-' else float(field) for field in fields[2:]]
+    except (ValueError, argparse.ArgumentTypeError) as exc:
+        raise argparse.ArgumentTypeError(error) from exc
+    if all(t is None for t in thresholds):
+        raise argparse.ArgumentTypeError('enable at least one profile threshold')
+    for threshold, limit in zip(thresholds, (100, 3600000, 100)):
+        if threshold is not None and not 0 <= threshold <= limit:
+            raise argparse.ArgumentTypeError('expected thresholds from 0 to 100 percent or 3600000 ms')
+    return (direction, port), Profile(minimum, *thresholds)
+
+
+def parse_network(value):
+    try:
+        network = ipaddress.ip_network(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    if getattr(network.network_address, 'scope_id', None) is not None:
+        raise argparse.ArgumentTypeError('CIDR must not include an IPv6 zone ID')
+    return network
+
+
+def collect_report(args, profiles, previous_scope):
+    capture = {'mode': 'live' if args.live else 'offline',
+               'limits': {'max_packets': args.max_packets, 'max_pending_handshakes': args.max_flows,
+                          'max_latency_samples_per_port': args.max_samples,
+                          'pending_timeout_seconds': args.pending_timeout}}
+    if args.live:
+        capture['limits'].update(duration_seconds=args.duration, requested_snaplen=args.snaplen)
+        capture['continuous'] = args.repeat
+    scope = None
+    if args.auto:
+        try:
+            scope = discover(args.live, args.local_ip, args.exclude_net, args.exclude_port,
+                             args.egress, args.max_flows)
+            scope.retain_egress_flows(previous_scope, time.time())
+        except ScopeError as exc:
+            capture['error'] = str(exc)
+    mon = Monitor(args.service_port, args.max_flows, args.max_samples, args.pending_timeout,
+                  args.local_ip, scope=scope, profiles=profiles)
+    if 'error' not in capture:
+        try:
+            if args.live:
+                live_capture(args, mon, capture)
+            elif args.pcap and args.pcap != '-':
+                with open(args.pcap, 'rb') as fp:
+                    run_stream(fp, mon, args.max_packets)
+            else:
+                run_stream(sys.stdin.buffer, mon, args.max_packets)
+        except (CaptureError, OSError, subprocess.SubprocessError) as exc:
+            capture['error'] = str(exc)
+        except CaptureTerminated:
+            capture.update(error='interrupted by SIGTERM', interrupted=True, signal=signal.SIGTERM)
+        except KeyboardInterrupt:
+            capture.update(error='interrupted by user', interrupted=True, signal=signal.SIGINT)
+    capture['stop_reason'] = ('error' if capture.get('error') else
+                              'packet_limit' if mon.stats['packet_limit_reached'] else
+                              'time_limit' if capture.get('time_limit_reached') else
+                              'empty_scope' if capture.get('scope_empty') else 'end_of_stream')
+    return mon.report(capture), scope
+
+
 def main(argv=None):
-    p = argparse.ArgumentParser(prog='checker-sentinel monitor', description='Passive TCP service monitor; no firewall actions or identity classification')
+    p = argparse.ArgumentParser(
+        prog='checker-sentinel monitor', description='Passive TCP service monitor',
+        epilog='Anomaly profiles use percentages and milliseconds. MIN_SAMPLES is the minimum '
+               'number of latency samples for P95 or observed SYN attempts for the other thresholds. '
+               'The ACK percentage uses all observed attempts in the window. Use - to disable a threshold.',
+    )
     p.add_argument('pcap', nargs='?', help='classic PCAP file or - (stdin)')
     p.add_argument('--live', metavar='IFACE')
-    p.add_argument('--service-port', type=bounded(1,65535), action='append', required=True)
+    services = p.add_mutually_exclusive_group(required=True)
+    services.add_argument('--service-port', type=bounded(1,65535), action='append', default=[],
+                          help='explicit TCP service port; repeatable')
+    services.add_argument('--auto', action='store_true',
+                          help='discover local TCP listeners on the live Linux interface using ip and ss')
     p.add_argument('--local-ip', type=ipaddress.ip_address, action='append', default=[], help='optional local service address; repeatable')
+    p.add_argument('--egress', action='store_true',
+                   help='with --auto, also observe locally initiated TCP to global IP addresses')
+    p.add_argument('--exclude-net', type=parse_network, metavar='CIDR', action='append', default=[],
+                   help='with --auto, omit TCP involving this network; repeatable')
+    p.add_argument('--exclude-port', type=bounded(1,65535), metavar='PORT', action='append', default=[],
+                   help='with --auto, omit TCP involving this port; repeatable')
+    p.add_argument('--profile', type=parse_profile, metavar='[DIRECTION:]PORT:MIN_SAMPLES:MIN_ACK_PCT:MAX_P95_MS:MAX_RST_PCT',
+                   action='append', default=[], help='diagnostic thresholds per port and optional direction; repeatable')
     p.add_argument('--duration', type=bounded(1,3600), default=300)
     p.add_argument('--snaplen', type=bounded(96,4096), default=128)
     p.add_argument('--max-packets', type=bounded(1,5_000_000), default=100_000)
@@ -371,6 +547,7 @@ def main(argv=None):
     p.add_argument('--pending-timeout', type=bounded(1,600), default=60)
     p.add_argument('--tcpdump', default='tcpdump')
     p.add_argument('--json', dest='json_path')
+    p.add_argument('--repeat', action='store_true', help='refresh --json after each bounded live window')
     p.add_argument('--version', action='version', version=VERSION)
     a = p.parse_args(argv)
     if a.live and a.pcap: p.error('choose either PCAP or --live')
@@ -380,34 +557,49 @@ def main(argv=None):
             p.error('report path must differ from input PCAP')
     if len(set(a.service_port)) > 64: p.error('maximum 64 distinct ports')
     if a.live and (a.live.startswith('-') or '\x00' in a.live): p.error('invalid interface')
-    mon = Monitor(a.service_port, a.max_flows, a.max_samples, a.pending_timeout, a.local_ip)
-    capture = {'mode': 'live' if a.live else 'offline',
-               'limits': {'max_packets': a.max_packets, 'max_pending_handshakes': a.max_flows,
-                          'max_latency_samples_per_port': a.max_samples, 'pending_timeout_seconds': a.pending_timeout}}
-    if a.live:
-        capture['limits'].update(duration_seconds=a.duration, requested_snaplen=a.snaplen)
+    if a.auto and not a.live: p.error('--auto requires --live IFACE')
+    if (a.egress or a.exclude_net or a.exclude_port) and not a.auto:
+        p.error('--egress, --exclude-net and --exclude-port require --auto')
+    if len(set(a.exclude_net)) > 64 or len(set(a.exclude_port)) > 64:
+        p.error('maximum 64 distinct excluded networks and 64 distinct excluded ports')
+    if a.repeat and not (a.live and a.json_path): p.error('--repeat requires --live and --json')
+    profiles = {}
+    for key, profile in a.profile:
+        direction, port = key
+        if key in profiles: p.error(f'duplicate profile for {direction or "any direction"} port {port}')
+        if direction == 'outbound' and not a.egress: p.error('outbound profiles require --egress')
+        if a.service_port and port not in a.service_port: p.error(f'profile port {port} is not monitored')
+        profiles[key] = profile
+
+    previous_handler = None
+    if a.live and threading.current_thread() is threading.main_thread():
+        previous_handler = signal.signal(signal.SIGTERM, terminate_capture)
+    scope = None
     try:
-        if a.live:
-            live_capture(a, mon, capture)
-        elif a.pcap and a.pcap != '-':
-            with open(a.pcap,'rb') as f: run_stream(f, mon, a.max_packets)
-        else:
-            run_stream(sys.stdin.buffer, mon, a.max_packets)
-    except (CaptureError, OSError, subprocess.SubprocessError) as exc:
-        capture['error'] = str(exc)
+        while True:
+            started = time.monotonic()
+            report, scope = collect_report(a, profiles, scope)
+            if a.json_path:
+                try: atomic_json(a.json_path, report)
+                except OSError as exc:
+                    print(f'Cannot write report: {exc}', file=sys.stderr)
+                    return 2
+            print(json.dumps(report, indent=None if a.repeat else 2, ensure_ascii=False, allow_nan=False), flush=True)
+            capture = report['capture']
+            if capture.get('error'):
+                return 128 + capture['signal'] if capture.get('interrupted') else 2
+            if not a.repeat:
+                return 0
+            remaining = a.duration - (time.monotonic() - started)
+            if remaining > 0:
+                time.sleep(remaining)
+    except CaptureTerminated:
+        return 128 + signal.SIGTERM
     except KeyboardInterrupt:
-        capture['error'] = 'interrupted by user'
-    capture['stop_reason'] = ('error' if capture.get('error') else
-                              'packet_limit' if mon.stats['packet_limit_reached'] else
-                              'time_limit' if capture.get('time_limit_reached') else 'end_of_stream')
-    report = mon.report(capture)
-    if a.json_path:
-        try: atomic_json(a.json_path, report)
-        except OSError as exc:
-            print(f'Cannot write report: {exc}', file=sys.stderr)
-            return 2
-    print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
-    return 2 if capture.get('error') else 0
+        return 128 + signal.SIGINT
+    finally:
+        if previous_handler is not None:
+            signal.signal(signal.SIGTERM, previous_handler)
 
 
 if __name__ == '__main__':

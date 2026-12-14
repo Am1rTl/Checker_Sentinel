@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Checker Sentinel</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/dashboard.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#overview"><span class="brand-mark" aria-hidden="true"></span>Checker Sentinel</a>
+    <nav aria-label="Разделы">
+      <a href="#services">Сервисы</a>
+      <a href="#traffic">Трафик</a>
+      <a href="#decisions">Журнал</a>
+    </nav>
+    <span class="connection" id="connection-status" role="status">Читаем отчёты</span>
+  </header>
+  <main id="overview">
+    <header class="section-heading overview-heading">
+      <div>
+        <h1>Сетевой обзор</h1>
+        <p>Прокси, TCP-наблюдение и решения по каждому порту.</p>
+      </div>
+      <span class="muted small" id="refresh-note"></span>
+    </header>
+    <div class="metrics" id="overview-metrics" aria-label="Сводка решений"></div>
+    <div id="source-issues" class="source-issues"></div>
+
+    <section id="services" aria-labelledby="service-heading">
+      <header class="section-heading">
+        <div>
+          <h2 id="service-heading">Сервисы под прокси</h2>
+          <p>Режим допуска, счётчики и лимиты каждого входного TCP-порта.</p>
+        </div>
+      </header>
+      <div id="gate-reports" class="gate-grid"></div>
+    </section>
+
+    <section id="traffic" aria-labelledby="traffic-heading">
+      <header class="section-heading">
+        <div>
+          <h2 id="traffic-heading">Наблюдаемый трафик</h2>
+          <p>Пакеты, ответы на SYN и пороги по отдельным сервисам.</p>
+        </div>
+      </header>
+      <div id="monitor-reports" class="monitor-list"></div>
+    </section>
+
+    <section id="decisions" aria-labelledby="decision-heading">
+      <header class="section-heading">
+        <div>
+          <h2 id="decision-heading">Журнал решений</h2>
+          <p>Прокси принимает решения о TCP-соединениях. Пакеты из PCAP отображаются в разделе наблюдения.</p>
+        </div>
+      </header>
+      <div class="panel">
+        <div class="filters">
+          <label for="event-service">Порт прокси</label>
+          <select id="event-service"><option value="">Все порты</option></select>
+          <label for="event-action">Решение</label>
+          <select id="event-action"><option value="">Все решения</option></select>
+          <span class="small muted" id="event-count"></span>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>Время</th><th>Порт прокси</th><th>Клиент</th><th>Решение</th><th>Причина</th></tr></thead>
+            <tbody id="event-rows"></tbody>
+          </table>
+        </div>
+        <p class="empty-state" id="event-empty">Читаем журнал прокси.</p>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

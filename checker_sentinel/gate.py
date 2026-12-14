@@ -6,7 +6,7 @@ import json
 import signal
 import sys
 import time
-from collections import Counter
+from collections import Counter, deque
 from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,6 +15,7 @@ from .service_monitor import atomic_json, bounded
 
 
 BACKEND_TIMEOUT = 5
+RECENT_EVENT_LIMIT = 100
 COUNT_KEYS = ('accepted', 'forwarded', 'blocked', 'would_block', 'disconnected',
               'overload', 'idle', 'errors', 'backend_connect_errors', 'relay_errors')
 
@@ -50,6 +51,7 @@ class Gate:
         self.allowed = set(args.checker)
         self.mode = args.mode if self.allowed else 'learn'
         self.stats = Counter()
+        self.events = deque(maxlen=RECENT_EVENT_LIMIT)
         self.bytes = Counter()
         self.active = 0
         self.clients = {}
@@ -61,12 +63,21 @@ class Gate:
             self.allowed = found
             self.mode = self.args.mode
             if self.mode == 'enforce':
-                for task, addr in list(self.clients.items()):
-                    if addr not in self.allowed:
+                for task, peer in list(self.clients.items()):
+                    if peer[0] not in self.allowed:
                         task.cancel()
                         self.stats['disconnected'] += 1
+                        self.record_event('disconnected', 'source_not_allowlisted_after_learning', peer)
         else:
             self.mode = 'observe'
+
+    def record_event(self, action, reason, peer):
+        self.events.appendleft({
+            'timestamp': datetime.now(timezone.utc).isoformat(timespec='milliseconds'),
+            'action': action,
+            'reason': reason,
+            'client': {'address': peer[0], 'port': peer[1]},
+        })
 
     def snapshot(self):
         detector = self.detector
@@ -90,6 +101,7 @@ class Gate:
             'kind': 'gate',
             'schema_version': 1,
             'updated_at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+            'report_interval_seconds': getattr(self.args, 'report_interval', 30),
             'status': 'stopped' if self.stopping else 'running',
             'uptime_seconds': int(now - self.started),
             'mode': self.mode,
@@ -98,6 +110,7 @@ class Gate:
             'backend': {'address': self.args.backend, 'port': self.args.target},
             'active': self.active,
             'counts': {key: self.stats[key] for key in COUNT_KEYS},
+            'events': list(self.events),
             'bytes': {key: self.bytes[key] for key in ('client_to_backend', 'backend_to_client')},
             'allowed': sorted(self.allowed),
             'overflow': detector.overflow,
@@ -112,20 +125,24 @@ class Gate:
         if self.stopping:
             writer.close()
             return
-        addr = writer.get_extra_info('peername')[0]
+        peer = writer.get_extra_info('peername')
+        addr = peer[0]
         self.stats['accepted'] += 1
         if self.mode in ('shadow', 'enforce') and addr not in self.allowed:
             if self.mode == 'enforce':
                 self.stats['blocked'] += 1
+                self.record_event('blocked', 'source_not_allowlisted', peer)
                 writer.close()
                 return
             self.stats['would_block'] += 1
+            self.record_event('would_block', 'source_not_allowlisted', peer)
         if self.active >= self.args.capacity:
             self.stats['overload'] += 1
+            self.record_event('overload', 'capacity_limit', peer)
             writer.close()
             return
         self.active += 1
-        self.clients[asyncio.current_task()] = addr
+        self.clients[asyncio.current_task()] = peer
         upstream = None
         tasks = []
         seen = set()
@@ -159,6 +176,7 @@ class Gate:
                 remaining = self.args.idle - (time.monotonic() - last)
                 if remaining <= 0:
                     self.stats['idle'] += 1
+                    self.record_event('idle', 'idle_timeout', peer)
                     interrupted = True
                     break
                 done, pending = await asyncio.wait(pending, timeout=remaining,
@@ -168,9 +186,16 @@ class Gate:
         except asyncio.CancelledError:
             interrupted = True
             raise
-        except (OSError, asyncio.TimeoutError):
+        except (OSError, asyncio.TimeoutError) as exc:
             self.stats['errors'] += 1
-            self.stats['backend_connect_errors' if upstream is None else 'relay_errors'] += 1
+            if upstream is None:
+                self.stats['backend_connect_errors'] += 1
+                reason = ('backend_connect_timeout' if isinstance(exc, asyncio.TimeoutError)
+                          else 'backend_connect_failed')
+                self.record_event('backend_connect_error', reason, peer)
+            else:
+                self.stats['relay_errors'] += 1
+                self.record_event('relay_error', 'relay_io_error', peer)
         finally:
             self.active -= 1
             self.clients.pop(asyncio.current_task(), None)

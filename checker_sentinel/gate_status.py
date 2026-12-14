@@ -48,6 +48,11 @@ def summary(snapshot):
     rounds = snapshot['rounds_seen']
     allowed = [f'{addr} ({rounds[addr]} rounds)' if addr in rounds else addr for addr in snapshot['allowed']]
     lines.append(f"Allowlist ({len(allowed)}) | " + (', '.join(allowed) if allowed else 'empty'))
+    events = snapshot.get('events', [])
+    if events:
+        lines.append('Recent TCP connection events')
+        for event in events[:10]:
+            lines.append(f"{event['timestamp']} | {event['action']} | {endpoint(**event['client'])} | {event['reason']}")
     return '\n'.join(lines)
 
 

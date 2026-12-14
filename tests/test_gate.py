@@ -1,7 +1,8 @@
 import asyncio
 import unittest
+from datetime import datetime, timezone
 from types import SimpleNamespace
-from checker_sentinel.gate import Gate, Detector
+from checker_sentinel.gate import RECENT_EVENT_LIMIT, Gate, Detector
 from checker_sentinel.gate_status import summary
 
 
@@ -99,7 +100,27 @@ class LocalTCP(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot['counts']['would_block'], 1)
         self.assertEqual(snapshot['counts']['blocked'], 1)
         self.assertEqual(snapshot['bytes'], {'client_to_backend': 5, 'backend_to_client': 5})
-        self.assertIn('Allowlist threshold 4/5 rounds', summary(snapshot))
+        events = snapshot['events']
+        self.assertEqual([event['action'] for event in events], ['blocked', 'would_block'])
+        for event in events:
+            self.assertEqual(event['reason'], 'source_not_allowlisted')
+            self.assertEqual(event['client']['address'], '127.0.0.1')
+            self.assertGreater(event['client']['port'], 0)
+            self.assertEqual(datetime.fromisoformat(event['timestamp']).tzinfo, timezone.utc)
+        report = summary(snapshot)
+        self.assertIn('Allowlist threshold 4/5 rounds', report)
+        self.assertIn('Recent TCP connection events', report)
+        self.assertIn(f"blocked | 127.0.0.1:{events[0]['client']['port']} | source_not_allowlisted", report)
+
+    async def test_event_history_keeps_only_recent_events_for_this_listener(self):
+        other = Gate(self.g.args)
+        for port in range(1024, 1024 + RECENT_EVENT_LIMIT + 1):
+            self.g.record_event('blocked', 'source_not_allowlisted', ('127.0.0.1', port))
+        events = self.g.snapshot()['events']
+        self.assertEqual(len(events), RECENT_EVENT_LIMIT)
+        self.assertEqual(events[0]['client']['port'], 1024 + RECENT_EVENT_LIMIT)
+        self.assertEqual(events[-1]['client']['port'], 1025)
+        self.assertEqual(other.snapshot()['events'], [])
 
     async def test_disconnect_on_freeze(self):
         r,w = await asyncio.open_connection('127.0.0.1', self.port)
@@ -111,5 +132,9 @@ class LocalTCP(unittest.IsolatedAsyncioTestCase):
             self.g.freeze()
             self.assertEqual(await asyncio.wait_for(r.read(), 2), b'')
             self.assertEqual(self.g.stats['disconnected'], 1)
+            event, = self.g.snapshot()['events']
+            self.assertEqual(event['action'], 'disconnected')
+            self.assertEqual(event['reason'], 'source_not_allowlisted_after_learning')
+            self.assertEqual(event['client']['port'], w.get_extra_info('sockname')[1])
         finally:
             w.close()

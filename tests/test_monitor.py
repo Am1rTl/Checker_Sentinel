@@ -1,16 +1,21 @@
+import contextlib
 import io
 import ipaddress
 import json
 import os
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from checker_sentinel import service_monitor as m
+from checker_sentinel import auto_scope
 
 CLIENT='192.0.2.1'; SERVER='192.0.2.2'; PORT=31337
 
@@ -34,6 +39,117 @@ def pcap(records, *, endian='<',nano=False,link=1,snap=65535):
         data,original = record if isinstance(record,tuple) else (record,len(record))
         out.extend(struct.pack(endian+'IIII',i,0,len(data),original)+data)
     return bytes(out)
+
+
+class AutoMonitorTests(unittest.TestCase):
+    def test_inventory_expands_only_matching_interfaces_and_address_families(self):
+        ipv4 = '10.7.0.10'
+        ipv6 = '2001:db8:7::10'
+        interfaces = [
+            {'ifname': 'lan0', 'addr_info': [{'family': 'inet', 'local': ipv4},
+                                          {'family': 'inet6', 'local': ipv6}]},
+            {'ifname': 'lan1', 'addr_info': [{'family': 'inet', 'local': '10.8.0.10'}]},
+            {'ifname': 'lo', 'addr_info': [{'family': 'inet', 'local': '127.0.0.1'}]},
+        ]
+        ipv4_listeners = '\n'.join([
+            'LISTEN 0 128 0.0.0.0:8080 0.0.0.0:*',
+            'LISTEN 0 128 0.0.0.0%lan1:8081 0.0.0.0:*',
+            'LISTEN 0 128 127.0.0.1:8000 0.0.0.0:*',
+            'LISTEN 0 128 10.8.0.10:8001 0.0.0.0:*',
+            f'LISTEN 0 128 {ipv4}:5432 0.0.0.0:*',
+        ])
+        ipv6_listeners = '\n'.join([
+            'LISTEN 0 128 *:443 *:* ino:100 v6only:0',
+            'LISTEN 0 128 [::]:8443 [::]:* ino:101 v6only:1',
+        ])
+        with mock.patch.object(auto_scope, 'inventory', side_effect=[json.dumps(interfaces),
+                                                                     ipv4_listeners, ipv6_listeners]):
+            scope = auto_scope.discover('lan0', [], [], [5432], True, 100)
+        self.assertEqual({(service.address, service.port) for service in scope.listeners.values()},
+                         {(ipv4, 8080), (ipv4, 443), (ipv6, 443), (ipv6, 8443)})
+        self.assertIn('not (net 127.0.0.0/8 or net ::1/128 or port 5432)', scope.capture_filter)
+
+    def test_scope_keeps_local_replies_and_tracked_public_egress_separate(self):
+        local = '10.7.0.10'
+        host = ipaddress.ip_address(local)
+        local_alias = ipaddress.ip_address('172.21.1.1')
+        excluded = ipaddress.ip_network('9.9.9.0/24')
+        scope = auto_scope.AutoScope('lan0', [host], [host, local_alias], [(host, 80)],
+                                     excluded_nets=[excluded], excluded_ports=[6432], egress=True)
+        monitor = m.Monitor([], scope=scope)
+        frames = [
+            frame('10.7.0.9', local, 41000, 80),
+            frame(local, '10.7.0.9', 80, 41000, flags=18, ack=101),
+            frame(local, '8.8.8.8', 42000, 80),
+            frame('8.8.8.8', local, 80, 42000, flags=18, ack=101),
+            frame('8.8.8.8', local, 80, 42000, flags=16, payload=b'reply'),
+            frame('8.8.8.8', local, 80, 42001, flags=18, ack=101),
+            frame(local, '10.8.0.10', 43000, 80),
+            frame(local, '10.8.0.10', 43001, 5432),
+            frame(local, '8.8.8.8', 43002, 6432),
+            frame(local, '9.9.9.9', 43003, 8443),
+            frame(str(local_alias), local, 43004, 80),
+        ]
+        m.run_stream(io.BytesIO(pcap(frames)), monitor, 100)
+        report = monitor.report({'mode': 'live'})
+        inbound, egress = report['services']
+        self.assertEqual((inbound['direction'], inbound['address'], inbound['port']), ('inbound', local, 80))
+        self.assertEqual((egress['direction'], egress['port']), ('outbound', 80))
+        self.assertNotIn('address', egress)
+        self.assertEqual(inbound['syn_ack_matched'], 1)
+        self.assertEqual(egress['syn_ack_matched'], 1)
+        self.assertEqual((inbound['incoming_packets'], inbound['outgoing_packets']), (1, 1))
+        self.assertEqual((egress['incoming_packets'], egress['outgoing_packets']), (2, 1))
+        self.assertEqual(report['stats']['ignored'], {'unobserved_egress_flow': 1,
+                         'outside_capture_scope': 3, 'excluded_port': 1, 'excluded_network': 1})
+
+    def test_profiles_report_silent_services_and_insufficient_latency_samples(self):
+        profiles = dict(m.parse_profile(value) for value in (
+            '8080:2:95:25:-', '8081:1:95:100:100',
+        ))
+        monitor = m.Monitor([8080, 8081], profiles=profiles)
+        monitor.feed(0, 1, frame(dport=8080, sport=40000))
+        monitor.feed(1, 1, frame(dport=8080, sport=40001))
+        monitor.feed(1, 1, frame(dport=8081))
+        monitor.feed(1.05, 1, frame(SERVER, CLIENT, 8081, 40000, flags=18, ack=101))
+        silent, healthy = monitor.report({'mode': 'offline'})['services']
+        self.assertEqual(silent['pending_at_end'], 2)
+        self.assertEqual(silent['anomalies'], [dict(metric='syn_ack_percent', value=0.0,
+                                                  threshold=95.0, comparison='below')])
+        self.assertEqual(silent['profile_observations']['syn_ack_p95_ms']['status'], 'insufficient_samples')
+        self.assertNotIn('rst_percent', silent['profile_observations'])
+        self.assertEqual(healthy['anomalies'], [])
+        self.assertEqual(healthy['profile_observations']['syn_ack_p95_ms']['value'], 50.0)
+
+    def test_repeat_can_count_data_on_an_egress_connection_opened_in_the_prior_window(self):
+        local = ipaddress.ip_address('10.7.0.10')
+        first_scope = auto_scope.AutoScope('lan0', [local], [local], [], egress=True)
+        first_window = m.Monitor([], scope=first_scope)
+        first_window.feed(1, 1, frame(str(local), '8.8.8.8', 45001, 443))
+        first_window.feed(2, 1, frame('8.8.8.8', str(local), 443, 45001, flags=18, ack=101))
+
+        second_scope = auto_scope.AutoScope('lan0', [local], [local], [], egress=True)
+        second_scope.retain_egress_flows(first_scope, 3)
+        second_window = m.Monitor([], scope=second_scope)
+        second_window.feed(4, 1, frame(str(local), '8.8.8.8', 45001, 443, flags=16, payload=b'a'))
+        service, = second_window.report({'mode': 'live'})['services']
+        self.assertEqual((service['direction'], service['port']), ('outbound', 443))
+        self.assertEqual(service['syn_attempts_observed'], 0)
+        self.assertEqual(service['payload_wire_bytes'], 1)
+
+    def test_repeat_waits_after_early_report_and_stops_on_capture_error(self):
+        with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()) as output:
+            path = Path(td) / 'monitor.json'
+            reports = [{'capture': {'scope_empty': True}}, {'capture': {'error': 'capture failed'}}]
+            with mock.patch.object(m, 'collect_report', side_effect=[(report, None) for report in reports]), \
+                 mock.patch.object(m.time, 'sleep') as sleep:
+                result = m.main(['--live', 'dummy', '--auto', '--duration', '4', '--repeat', '--json', str(path)])
+            self.assertEqual(result, 2)
+            self.assertEqual([json.loads(line) for line in output.getvalue().splitlines()], reports)
+            self.assertEqual(json.loads(path.read_text()), reports[-1])
+            sleep.assert_called_once()
+            self.assertGreater(sleep.call_args.args[0], 0)
+            self.assertLessEqual(sleep.call_args.args[0], 4)
 
 
 class MonitorTests(unittest.TestCase):
@@ -148,6 +264,34 @@ class MonitorTests(unittest.TestCase):
             stub=Path(td)/'tcpdump';stub.write_text('#!/usr/bin/env python3\nimport sys\nsys.stderr.buffer.write(b"x"*200000+b"\\n3 packets dropped by kernel\\n");sys.stderr.flush()\nsys.stdout.buffer.write('+repr(pcap([frame()]))+');sys.stdout.flush()\n');stub.chmod(0o700)
             run=subprocess.run([sys.executable,m.__file__,'--live','dummy','--service-port',str(PORT),'--tcpdump',str(stub),'--duration','3'],capture_output=True,timeout=8)
             self.assertEqual(run.returncode,0,run.stderr);report=json.loads(run.stdout);self.assertEqual(report['capture']['kernel_drops'],3);self.assertEqual(report['stats']['records'],1)
+    @unittest.skipUnless(os.name == 'posix', 'POSIX subprocess signals required')
+    def test_live_sigterm_reaps_tcpdump(self):
+        with tempfile.TemporaryDirectory() as td:
+            stub = Path(td) / 'tcpdump'
+            ready = Path(td) / 'ready'
+            stub.write_text('#!/usr/bin/env python3\nimport os,sys,time\n'
+                            f'sys.stdout.buffer.write({pcap([])!r})\nsys.stdout.flush()\n'
+                            f'with open({str(ready)!r}, "w") as fp: fp.write(str(os.getpid()))\n'
+                            'time.sleep(30)\n')
+            stub.chmod(0o700)
+            command = [sys.executable, m.__file__, '--live', 'dummy', '--service-port',
+                       str(PORT), '--tcpdump', str(stub)]
+            with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  start_new_session=True) as monitor:
+                try:
+                    end = time.monotonic() + 5
+                    while time.monotonic() < end and not (ready.exists() and ready.stat().st_size):
+                        time.sleep(0.01)
+                    child = int(ready.read_text())
+                    monitor.send_signal(signal.SIGTERM)
+                    stdout, stderr = monitor.communicate(timeout=5)
+                    self.assertEqual(monitor.returncode, 128 + signal.SIGTERM, stderr)
+                    self.assertTrue(json.loads(stdout)['capture']['interrupted'])
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(child, 0)
+                finally:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(monitor.pid, signal.SIGKILL)
     @unittest.skipUnless(os.name=='posix','POSIX executable stub required')
     def test_live_timeout_stops_unresponsive_child(self):
         with tempfile.TemporaryDirectory() as td:

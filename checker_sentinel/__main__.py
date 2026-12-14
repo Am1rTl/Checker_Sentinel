@@ -1,6 +1,6 @@
 import argparse
 import sys
-from . import gate, gate_status, generate_demo, service_monitor
+from . import dashboard, gate, gate_status, generate_demo, service_monitor
 
 
 def main(argv=None):
@@ -13,6 +13,7 @@ def main(argv=None):
         "demo": (generate_demo.main, "Generate local sample PCAP files"),
         "gate": (gate.run, "Run the TCP proxy (default mode is shadow)"),
         "stats": (gate_status.main, "Read the latest TCP proxy statistics and policy"),
+        "web": (dashboard.main, "Open a local dashboard for proxy and monitor reports"),
     }
     for name, (_, description) in actions.items():
         commands.add_parser(name, help=description, add_help=False)

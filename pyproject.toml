@@ -12,4 +12,7 @@ requires-python = ">=3.10"
 checker-sentinel = "checker_sentinel.__main__:main"
 
 [tool.setuptools]
-packages = ["checker_sentinel"]
+packages = ["checker_sentinel", "checker_sentinel.web"]
+
+[tool.setuptools.package-data]
+"checker_sentinel.web" = ["*.html", "*.css", "*.js"]
