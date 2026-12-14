@@ -88,6 +88,7 @@ class WatchTests(unittest.TestCase):
             self.assertTrue(args.auto and args.repeat and args.egress)
             self.assertEqual(args.live, 'any')
             self.assertEqual(args.duration, 10)
+            self.assertEqual(args.packet_log, 200)
             self.assertEqual(args.exclude_port, [5432])
             watch.service_monitor.atomic_json(args.json_path, report)
             connection = http.client.HTTPConnection(ADDRESS, servers[0].server_port, timeout=2)

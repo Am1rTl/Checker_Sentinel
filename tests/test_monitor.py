@@ -153,6 +153,29 @@ class AutoMonitorTests(unittest.TestCase):
 
 
 class MonitorTests(unittest.TestCase):
+    def test_packet_log_bounds_metadata_and_counts_transport_signals(self):
+        monitor = m.Monitor([PORT], packet_log_limit=4)
+        monitor.feed(10, 1, frame(payload=b'secret body'))
+        monitor.feed(11, 1, frame())
+        monitor.feed(12, 1, frame(SERVER, CLIENT, PORT, 40000, flags=18, ack=101))
+        monitor.feed(13, 1, frame(SERVER, CLIENT, PORT, 40001, flags=18, ack=101))
+        monitor.feed(14, 1, frame(SERVER, CLIENT, PORT, 40002, flags=4, payload=b'secret body'))
+        monitor.feed(15, 1, frame(dport=PORT + 1))
+
+        report = monitor.report({'mode': 'offline'})
+        log = report['packet_log']
+        self.assertEqual(log['packets'], 5)
+        self.assertEqual(log['flagged_packets'], 3)
+        self.assertEqual(log['packets_per_second'], 1.0)
+        self.assertEqual([event['score'] for event in log['items']], [1, 1, 0, 1])
+        self.assertEqual([event['signal'] for event in log['items']],
+                         ['rst_packets', 'syn_ack_unmatched', None, 'syn_retransmissions'])
+        self.assertEqual(log['items'][0]['source'], {'address': SERVER, 'port': PORT})
+        self.assertEqual(log['items'][0]['flags'], ['RST'])
+        self.assertEqual(log['items'][0]['ip_bytes'], 51)
+        self.assertNotIn('secret body', json.dumps(report))
+        self.assertNotIn('packet_log', m.Monitor([PORT]).report({'mode': 'offline'}))
+
     def monitor(self,**kwargs): return m.Monitor([PORT],**kwargs)
     def report(self,mon): return mon.report({'mode':'offline'})
     def service(self,mon): return self.report(mon)['services'][0]

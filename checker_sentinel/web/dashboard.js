@@ -46,6 +46,12 @@ const profileRules = {
   syn_ack_p95_ms: ['max_p95_ms', '≤', 'мс'],
   rst_percent: ['max_rst_percent', '≤', '%'],
 };
+const packetSignals = {
+  rst_packets: 'Сброс TCP',
+  syn_retransmissions: 'Повторный SYN',
+  syn_ack_unmatched: 'SYN/ACK без исходного SYN',
+};
+const packetDirections = {incoming: 'Входящий', outgoing: 'Исходящий'};
 
 const get = id => document.getElementById(id);
 const numeric = value => typeof value === 'number' && Number.isFinite(value);
@@ -100,7 +106,18 @@ function metric(label, count, tone = '') {
   return card;
 }
 
-function overview(gateSources) {
+function overview(gateSources, monitorSources) {
+  if (!gateSources.length && monitorSources.length === 1 && monitorSources[0].data.packet_log) {
+    const data = monitorSources[0].data;
+    const log = data.packet_log;
+    get('overview-metrics').replaceChildren(
+      metric('TCP-сервисы', records(data.services).length),
+      metric('Пакеты за окно', log.packets),
+      metric('Пакетов в секунду', log.packets_per_second),
+      metric('Пакеты со скором 1', log.flagged_packets, 'warn'),
+    );
+    return;
+  }
   const active = gateSources.filter(source => source.data.status === 'running' && !stale(source));
   const sum = (sources, valueFor) => sources.reduce((total, source) => {
     const value = valueFor(source.data);
@@ -294,7 +311,51 @@ function options(select, label, entries) {
 
 const eventService = get('event-service');
 const eventAction = get('event-action');
+const packetService = get('packet-service');
+const packetDirection = get('packet-direction');
+const packetScore = get('packet-score');
 let gateReports = [];
+let packetLogs = [];
+
+function renderPackets() {
+  const rows = packetLogs.flatMap(({log}) => records(log.items)).filter(packet =>
+    (!packetService.value || packetService.value === String(packet.service_port)) &&
+    (!packetDirection.value || packetDirection.value === packet.direction) &&
+    (!packetScore.value || packetScore.value === String(packet.score)));
+  rows.sort((a, b) => (Date.parse(b.timestamp) || 0) - (Date.parse(a.timestamp) || 0));
+  const visible = rows.slice(0, 200);
+  get('packet-rows').replaceChildren(...visible.map(packet => {
+    const row = node('tr');
+    const time = node('td', 'mono');
+    const score = node('td', 'mono');
+    time.append(stamp(packet.timestamp));
+    score.append(badge([format(packet.score), packet.score ? 'warn' : '']));
+    const flags = Array.isArray(packet.flags) ? packet.flags.join(' ') : '';
+    row.append(time, textCell(format(packet.service_port), 'mono'),
+      textCell(lookup(packetDirections, packet.direction, '—')),
+      textCell(endpoint(packet.source), 'mono'), textCell(endpoint(packet.destination), 'mono'),
+      textCell(flags || '—', 'mono'), textCell(format(packet.ip_bytes), 'mono'), score,
+      textCell(lookup(packetSignals, packet.signal, '—')));
+    return row;
+  }));
+  get('packet-count').textContent = rows.length ? `${format(visible.length)} из ${format(rows.length)}` : '';
+  const empty = get('packet-empty');
+  empty.hidden = rows.length > 0;
+  if (!packetLogs.length) empty.textContent = 'Для просмотра пакетов запустите watch или monitor с параметром --packet-log 200.';
+  else if (packetService.value || packetDirection.value || packetScore.value) empty.textContent = 'Для выбранных фильтров пакетов нет.';
+  else empty.textContent = 'В последнем окне захвата не было TCP-пакетов выбранных сервисов.';
+}
+
+function updatePacketLogs(monitorReports) {
+  packetLogs = monitorReports.filter(source => source.data.packet_log && Array.isArray(source.data.packet_log.items))
+    .map(source => ({name: source.name, log: source.data.packet_log}));
+  const ports = new Set(packetLogs.flatMap(({log}) => records(log.items).map(packet => packet.service_port)).filter(numeric));
+  options(packetService, 'Все порты', [...ports].sort((a, b) => a - b).map(port => [String(port), String(port)]));
+  get('packet-rates').replaceChildren(...packetLogs.map(({name, log}) => node('p', '',
+    `${packetLogs.length > 1 ? name + ' · ' : ''}${format(log.packets_per_second)} пак./с за окно · ` +
+    `пакетов ${format(log.packets)} · со скором 1 ${format(log.flagged_packets)}`)));
+  renderPackets();
+}
 
 function renderEvents() {
   const rows = [];
@@ -334,7 +395,7 @@ function render(sources) {
   const usable = sources.filter(source => source.state === 'ok');
   gateReports = usable.filter(source => source.kind === 'gate');
   const monitorReports = usable.filter(source => source.kind === 'monitor');
-  overview(gateReports);
+  overview(gateReports, monitorReports);
   const gates = get('gate-reports');
   const policies = new Set(Array.from(gates.querySelectorAll('details[open]'), item => item.dataset.gate));
   const focused = document.activeElement?.dataset.gatePolicy;
@@ -342,6 +403,7 @@ function render(sources) {
     : [emptyPanel('Отчёты прокси появятся после записи файлов gate.')]));
   if (focused !== undefined) gates.querySelector(`[data-gate-policy="${CSS.escape(focused)}"]`)?.focus({preventScroll: true});
   get('monitor-reports').replaceChildren(...(monitorReports.length ? monitorReports.map(monitorCard) : [emptyPanel('Для наблюдения подключите отчёт monitor параметром --monitor.')]));
+  updatePacketLogs(monitorReports);
   get('source-issues').replaceChildren(...sources.filter(source => source.state !== 'ok' || stale(source)).map(source => {
     const details = source.state === 'ok' ? 'снимок устарел, проверьте процесс сбора' : lookup(sourceErrors, source.state, 'отчёт недоступен');
     return node('p', 'source-issue small', `${source.name} · ${details}`);
@@ -353,6 +415,9 @@ function render(sources) {
 options(eventAction, 'Все решения', Object.entries(eventLabels).map(([key, [label]]) => [key, label]));
 eventService.addEventListener('change', renderEvents);
 eventAction.addEventListener('change', renderEvents);
+packetService.addEventListener('change', renderPackets);
+packetDirection.addEventListener('change', renderPackets);
+packetScore.addEventListener('change', renderPackets);
 
 async function poll() {
   const indicator = get('connection-status');

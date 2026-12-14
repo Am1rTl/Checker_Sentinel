@@ -33,7 +33,7 @@ def main(argv=None):
                         help='keep the latest JSON report at this path')
     parser.add_argument('--gate', action='append', type=Path, default=[], metavar='PATH',
                         help='display an existing gate snapshot; repeat for multiple listeners')
-    parser.set_defaults(pcap=None, repeat=True)
+    parser.set_defaults(pcap=None, repeat=True, packet_log=200)
     args = parser.parse_args(argv)
     args.auto = not args.service_port
     if not args.live:

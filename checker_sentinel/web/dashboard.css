@@ -125,6 +125,10 @@ tbody tr:hover { background: #192532; }
 .threshold-list { display: grid; gap: 5px; min-width: 130px; }
 .threshold-list div { font-size: 12px; }
 .threshold-signal { color: var(--warning); }
+.journal + .journal { margin-top: 16px; }
+.journal-heading { padding: 14px 15px 0; }
+.journal-heading p { margin-top: 5px; }
+#packet-rates:not(:empty) { margin-top: 8px; color: var(--accent); }
 .filter-count { margin-left: auto; }
 .filters { justify-content: flex-start; padding: 13px 15px; flex-wrap: wrap; }
 .filters label { font-size: 13px; color: var(--muted); }

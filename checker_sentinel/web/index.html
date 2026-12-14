@@ -51,11 +51,43 @@
     <section id="decisions" aria-labelledby="decision-heading">
       <header class="section-heading">
         <div>
-          <h2 id="decision-heading">Журнал решений</h2>
-          <p>Прокси принимает решения о TCP-соединениях. Пакеты из PCAP отображаются в разделе наблюдения.</p>
+          <h2 id="decision-heading">Пакеты и решения</h2>
         </div>
       </header>
-      <div class="panel">
+      <div class="panel journal" aria-labelledby="packet-heading">
+        <div class="journal-heading">
+          <h3 id="packet-heading">Наблюдаемые TCP-пакеты</h3>
+          <p class="small muted">Скор 1 отмечает RST, повторный SYN или SYN/ACK без наблюдавшегося SYN. Скор 0 означает отсутствие этих признаков.</p>
+          <div id="packet-rates" class="small muted" aria-label="Скорость пакетов"></div>
+        </div>
+        <div class="filters">
+          <label for="packet-service">Порт сервиса</label>
+          <select id="packet-service"><option value="">Все порты</option></select>
+          <label for="packet-direction">Направление</label>
+          <select id="packet-direction">
+            <option value="">Оба направления</option><option value="incoming">Входящие</option>
+            <option value="outgoing">Исходящие</option>
+          </select>
+          <label for="packet-score">Скор</label>
+          <select id="packet-score">
+            <option value="">Все пакеты</option><option value="1">С признаком</option>
+            <option value="0">Без признаков</option>
+          </select>
+          <span class="small muted filter-count" id="packet-count"></span>
+        </div>
+        <div class="table-scroll">
+          <table aria-label="Журнал TCP-пакетов">
+            <thead><tr><th>Время</th><th>Порт</th><th>Направление</th><th>Источник</th><th>Назначение</th><th>Флаги</th><th>IP, байт</th><th>Скор</th><th>Признак</th></tr></thead>
+            <tbody id="packet-rows"></tbody>
+          </table>
+        </div>
+        <p class="empty-state" id="packet-empty">Ожидаем окно захвата.</p>
+      </div>
+      <div class="panel journal" aria-labelledby="gate-events-heading">
+        <div class="journal-heading">
+          <h3 id="gate-events-heading">Решения TCP-прокси</h3>
+          <p class="small muted">Здесь отражаются решения gate о TCP-соединениях.</p>
+        </div>
         <div class="filters">
           <label for="event-service">Порт прокси</label>
           <select id="event-service"><option value="">Все порты</option></select>
