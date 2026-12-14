@@ -516,16 +516,8 @@ def collect_report(args, profiles, previous_scope):
     return mon.report(capture), scope
 
 
-def main(argv=None):
-    p = argparse.ArgumentParser(
-        prog='checker-sentinel monitor', description='Passive TCP service monitor',
-        epilog='Anomaly profiles use percentages and milliseconds. MIN_SAMPLES is the minimum '
-               'number of latency samples for P95 or observed SYN attempts for the other thresholds. '
-               'The ACK percentage uses all observed attempts in the window. Use - to disable a threshold.',
-    )
-    p.add_argument('pcap', nargs='?', help='classic PCAP file or - (stdin)')
-    p.add_argument('--live', metavar='IFACE')
-    services = p.add_mutually_exclusive_group(required=True)
+def add_capture_options(p, *, require_service_mode=True, default_duration=300):
+    services = p.add_mutually_exclusive_group(required=require_service_mode)
     services.add_argument('--service-port', type=bounded(1,65535), action='append', default=[],
                           help='explicit TCP service port; repeatable')
     services.add_argument('--auto', action='store_true',
@@ -539,17 +531,17 @@ def main(argv=None):
                    help='with --auto, omit TCP involving this port; repeatable')
     p.add_argument('--profile', type=parse_profile, metavar='[DIRECTION:]PORT:MIN_SAMPLES:MIN_ACK_PCT:MAX_P95_MS:MAX_RST_PCT',
                    action='append', default=[], help='diagnostic thresholds per port and optional direction; repeatable')
-    p.add_argument('--duration', type=bounded(1,3600), default=300)
+    p.add_argument('--duration', type=bounded(1,3600), default=default_duration,
+                   help=f'capture window in seconds (default: {default_duration})')
     p.add_argument('--snaplen', type=bounded(96,4096), default=128)
     p.add_argument('--max-packets', type=bounded(1,5_000_000), default=100_000)
     p.add_argument('--max-flows', type=bounded(1,100_000), default=10_000, help='maximum pending TCP handshakes')
     p.add_argument('--max-samples', type=bounded(1,10_000), default=4096, help='maximum latency samples per port')
     p.add_argument('--pending-timeout', type=bounded(1,600), default=60)
     p.add_argument('--tcpdump', default='tcpdump')
-    p.add_argument('--json', dest='json_path')
-    p.add_argument('--repeat', action='store_true', help='refresh --json after each bounded live window')
-    p.add_argument('--version', action='version', version=VERSION)
-    a = p.parse_args(argv)
+
+
+def validate_options(p, a):
     if a.live and a.pcap: p.error('choose either PCAP or --live')
     if a.json_path and a.pcap and a.pcap != '-':
         src, dst = Path(a.pcap), Path(a.json_path)
@@ -570,7 +562,10 @@ def main(argv=None):
         if direction == 'outbound' and not a.egress: p.error('outbound profiles require --egress')
         if a.service_port and port not in a.service_port: p.error(f'profile port {port} is not monitored')
         profiles[key] = profile
+    return profiles
 
+
+def run_capture(a, profiles, *, on_report=None):
     previous_handler = None
     if a.live and threading.current_thread() is threading.main_thread():
         previous_handler = signal.signal(signal.SIGTERM, terminate_capture)
@@ -584,7 +579,10 @@ def main(argv=None):
                 except OSError as exc:
                     print(f'Cannot write report: {exc}', file=sys.stderr)
                     return 2
-            print(json.dumps(report, indent=None if a.repeat else 2, ensure_ascii=False, allow_nan=False), flush=True)
+            if on_report is None:
+                print(json.dumps(report, indent=None if a.repeat else 2, ensure_ascii=False, allow_nan=False), flush=True)
+            else:
+                on_report(report)
             capture = report['capture']
             if capture.get('error'):
                 return 128 + capture['signal'] if capture.get('interrupted') else 2
@@ -600,6 +598,23 @@ def main(argv=None):
     finally:
         if previous_handler is not None:
             signal.signal(signal.SIGTERM, previous_handler)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(
+        prog='checker-sentinel monitor', description='Passive TCP service monitor',
+        epilog='Anomaly profiles use percentages and milliseconds. MIN_SAMPLES is the minimum '
+               'number of latency samples for P95 or observed SYN attempts for the other thresholds. '
+               'The ACK percentage uses all observed attempts in the window. Use - to disable a threshold.',
+    )
+    p.add_argument('pcap', nargs='?', help='classic PCAP file or - (stdin)')
+    p.add_argument('--live', metavar='IFACE')
+    add_capture_options(p)
+    p.add_argument('--json', dest='json_path')
+    p.add_argument('--repeat', action='store_true', help='refresh --json after each bounded live window')
+    p.add_argument('--version', action='version', version=VERSION)
+    args = p.parse_args(argv)
+    return run_capture(args, validate_options(p, args))
 
 
 if __name__ == '__main__':

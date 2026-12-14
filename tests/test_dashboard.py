@@ -1,10 +1,14 @@
+import contextlib
 import http.client
+import io
 import json
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from checker_sentinel import watch
 from checker_sentinel.dashboard import ADDRESS, DashboardServer
 
 
@@ -62,3 +66,46 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(self.request('/api/snapshots', host='external.example')[0], 403)
         self.assertEqual(self.request('/monitor.json')[0], 404)
         self.assertEqual(self.request('/api/snapshots', method='POST')[0], 501)
+
+
+class WatchTests(unittest.TestCase):
+    def test_watch_serves_the_capture_report_and_closes_the_session(self):
+        report = {
+            'capture': {'mode': 'live', 'continuous': True},
+            'services': [{'port': 8080, 'packets': 5}],
+            'updated_at': '2026-01-01T10:00:00+00:00',
+            'observation_status': 'observed',
+        }
+        servers = []
+
+        def bind_ephemeral_port(port, sources):
+            self.assertEqual(port, 8765)
+            server = DashboardServer(0, sources)
+            servers.append(server)
+            return server
+
+        def capture(args, profiles, *, on_report):
+            self.assertTrue(args.auto and args.repeat and args.egress)
+            self.assertEqual(args.live, 'any')
+            self.assertEqual(args.duration, 10)
+            self.assertEqual(args.exclude_port, [5432])
+            watch.service_monitor.atomic_json(args.json_path, report)
+            connection = http.client.HTTPConnection(ADDRESS, servers[0].server_port, timeout=2)
+            try:
+                connection.request('GET', '/api/snapshots')
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(json.load(response)['sources'][0]['data'], report)
+            finally:
+                connection.close()
+            on_report(report)
+            return 130
+
+        with mock.patch.object(watch.dashboard, 'DashboardServer', side_effect=bind_ephemeral_port), \
+             mock.patch.object(watch.service_monitor, 'run_capture', side_effect=capture), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(watch.main(['--egress', '--exclude-port', '5432']), 130)
+
+        self.assertIn('TCP services 1 | Packets 5', output.getvalue())
+        self.assertFalse(servers[0].sources[0][1].exists())
+        self.assertEqual(servers[0].socket.fileno(), -1)
