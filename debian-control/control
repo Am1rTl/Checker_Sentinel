@@ -1,0 +1,7 @@
+Package: checker-sentinel
+Version: 3.1.0
+Architecture: all
+Maintainer: Checker Sentinel Authors <maintainer@example.invalid>
+Depends: python3 (>= 3.10)
+Suggests: tcpdump
+Description: TCP monitoring and admission control CLI

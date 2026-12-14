@@ -1,0 +1,45 @@
+test_fallback (test_gate.Learning.test_fallback) ... {"mode": "observe", "active": 0, "counts": {}, "allowed": [], "overflow": false, "rounds_seen": {}}
+{"mode": "observe", "active": 0, "counts": {}, "allowed": [], "overflow": true, "rounds_seen": {}}
+ok
+test_rounds (test_gate.Learning.test_rounds) ... ok
+test_disconnect_on_freeze (test_gate.LocalTCP.test_disconnect_on_freeze) ... {"mode": "enforce", "active": 1, "counts": {"disconnected": 1}, "allowed": ["192.0.2.1"], "overflow": false, "rounds_seen": {"192.0.2.1": 5}}
+ok
+test_learn_and_filter (test_gate.LocalTCP.test_learn_and_filter) ... {"mode": "enforce", "active": 0, "counts": {"forwarded": 5}, "allowed": ["127.0.0.1"], "overflow": false, "rounds_seen": {"127.0.0.1": 5}}
+ok
+test_shadow (test_gate.LocalTCP.test_shadow) ... ok
+test_ambiguous_port (test_monitor.MonitorTests.test_ambiguous_port) ... ok
+test_atomic_json (test_monitor.MonitorTests.test_atomic_json) ... ok
+test_bad_ack (test_monitor.MonitorTests.test_bad_ack) ... ok
+test_bad_linktype (test_monitor.MonitorTests.test_bad_linktype) ... ok
+test_cli_partial_report_on_error (test_monitor.MonitorTests.test_cli_partial_report_on_error) ... ok
+test_expire (test_monitor.MonitorTests.test_expire) ... ok
+test_flow_limit (test_monitor.MonitorTests.test_flow_limit) ... ok
+test_fragment (test_monitor.MonitorTests.test_fragment) ... ok
+test_handshake (test_monitor.MonitorTests.test_handshake) ... ok
+test_invalid_cli_and_no_firewall_option (test_monitor.MonitorTests.test_invalid_cli_and_no_firewall_option) ... ok
+test_ipv6 (test_monitor.MonitorTests.test_ipv6) ... ok
+test_ipv6_extension (test_monitor.MonitorTests.test_ipv6_extension) ... ok
+test_live_stub_drains_stderr (test_monitor.MonitorTests.test_live_stub_drains_stderr) ... ok
+test_live_timeout_stops_unresponsive_child (test_monitor.MonitorTests.test_live_timeout_stops_unresponsive_child) ... ok
+test_local_ip_resolves_ambiguity (test_monitor.MonitorTests.test_local_ip_resolves_ambiguity) ... ok
+test_malformed_pcap (test_monitor.MonitorTests.test_malformed_pcap) ... ok
+test_missing_tcpdump (test_monitor.MonitorTests.test_missing_tcpdump) ... ok
+test_no_overwrite_input (test_monitor.MonitorTests.test_no_overwrite_input) ... ok
+test_non_monotonic_time (test_monitor.MonitorTests.test_non_monotonic_time) ... ok
+test_other_port (test_monitor.MonitorTests.test_other_port) ... ok
+test_packet_limit (test_monitor.MonitorTests.test_packet_limit) ... ok
+test_pcap_endian_timestamp_formats (test_monitor.MonitorTests.test_pcap_endian_timestamp_formats) ... ok
+test_reset (test_monitor.MonitorTests.test_reset) ... ok
+test_retransmission_no_timing (test_monitor.MonitorTests.test_retransmission_no_timing) ... ok
+test_sample_limit (test_monitor.MonitorTests.test_sample_limit) ... ok
+test_short_loopback (test_monitor.MonitorTests.test_short_loopback) ... ok
+test_short_tcp (test_monitor.MonitorTests.test_short_tcp) ... ok
+test_snaplen_truncation (test_monitor.MonitorTests.test_snaplen_truncation) ... ok
+test_tuple_reuse (test_monitor.MonitorTests.test_tuple_reuse) ... ok
+test_vlan_and_cooked (test_monitor.MonitorTests.test_vlan_and_cooked) ... ok
+test_wrap_ack (test_monitor.MonitorTests.test_wrap_ack) ... ok
+
+----------------------------------------------------------------------
+Ran 36 tests in 4.480s
+
+OK

@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+"""Passive, service-level TCP health monitor. Python 3.10+, stdlib only."""
+from __future__ import annotations
+
+import argparse
+import collections
+import contextlib
+import dataclasses
+import ipaddress
+import json
+import math
+import os
+import signal
+import statistics
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+
+VERSION = "3.1.0"
+MAGIC = {b'\xd4\xc3\xb2\xa1': ('<', 10**6), b'\xa1\xb2\xc3\xd4': ('>', 10**6),
+         b'\x4d\x3c\xb2\xa1': ('<', 10**9), b'\xa1\xb2\x3c\x4d': ('>', 10**9)}
+LINKTYPES = {0, 1, 101, 108, 113, 228, 229, 276}
+MAX_RECORD = 262144
+
+class CaptureError(Exception):
+    pass
+
+@dataclasses.dataclass(slots=True)
+class Packet:
+    src: bytes
+    dst: bytes
+    sport: int
+    dport: int
+    seq: int
+    ack: int
+    flags: int
+    payload_wire: int
+    payload_captured: int
+    family: int
+
+
+def read_pcap(stream, stats, max_packets):
+    """Stream classic pcap. Reject unsafe lengths before allocating."""
+    header = stream.read(24)
+    if len(header) != 24 or header[:4] not in MAGIC:
+        raise CaptureError('Invalid or unsupported classic PCAP (PCAPNG is not supported)')
+    endian, div = MAGIC[header[:4]]
+    major, minor, _, _, snap, linkraw = struct.unpack(endian + 'HHIIII', header[4:])
+    link = linkraw & 0xffff
+    if (major, minor) != (2, 4) or not 1 <= snap <= MAX_RECORD:
+        raise CaptureError('Unsupported PCAP version or snaplen')
+    if link not in LINKTYPES:
+        raise CaptureError(f'Unsupported PCAP linktype: {link}')
+    stats.update(linktype=link, snaplen=snap)
+    while stats['records'] < max_packets:
+        raw = stream.read(16)
+        if not raw:
+            return
+        if len(raw) != 16:
+            raise CaptureError('Truncated PCAP record header')
+        sec, frac, cap, orig = struct.unpack(endian + 'IIII', raw)
+        if frac >= div or cap > snap or cap > MAX_RECORD or cap > orig:
+            raise CaptureError('Invalid PCAP record timestamp or length')
+        frame = stream.read(cap)
+        if len(frame) != cap:
+            raise CaptureError('Truncated PCAP record body')
+        stats['records'] += 1
+        stats['capture_truncated_packets'] += int(cap < orig)
+        stats['captured_bytes'] += cap
+        stats['wire_bytes'] += orig
+        yield sec + frac / div, link, frame
+    # Conservatively mark the limit even when the file contains exactly N records.
+    stats['packet_limit_reached'] = True
+
+
+def unwrap(link, frame):
+    if link == 1:
+        if len(frame) < 14: return None
+        proto, off = int.from_bytes(frame[12:14], 'big'), 14
+    elif link in (113, 276):
+        off = 16 if link == 113 else 20
+        if len(frame) < off: return None
+        proto = int.from_bytes(frame[14:16] if link == 113 else frame[:2], 'big')
+    elif link in (101, 228, 229):
+        return frame if frame else None
+    elif link in (0, 108):
+        return frame[4:] if len(frame) > 4 else None
+    else:
+        return None
+    while proto in (0x8100, 0x88a8, 0x9100):
+        if len(frame) < off + 4: return None
+        proto = int.from_bytes(frame[off+2:off+4], 'big')
+        off += 4
+    return frame[off:] if proto in (0x0800, 0x86dd) else None
+
+
+def decode(link, frame):
+    ip = unwrap(link, frame)
+    if not ip: return None, 'non_ip_or_short_link'
+    family = ip[0] >> 4
+    if family == 4:
+        if len(ip) < 20: return None, 'short_ip'
+        off = (ip[0] & 15) * 4
+        total = int.from_bytes(ip[2:4], 'big')
+        if off < 20 or total < off or len(ip) < off: return None, 'invalid_ip'
+        if int.from_bytes(ip[6:8], 'big') & 0x3fff: return None, 'fragment'
+        proto, src, dst = ip[9], ip[12:16], ip[16:20]
+    elif family == 6:
+        if len(ip) < 40: return None, 'short_ip'
+        total = 40 + int.from_bytes(ip[4:6], 'big')
+        if total == 40: return None, 'unsupported_ipv6_jumbo_or_empty'
+        proto, off, src, dst = ip[6], 40, ip[8:24], ip[24:40]
+        # Bounded parsing of IPv6 extension headers; no fragment reassembly.
+        for _ in range(8):
+            if proto == 44: return None, 'fragment'
+            if proto not in (0, 43, 60, 51): break
+            if off + 2 > min(total, len(ip)): return None, 'short_extension'
+            next_proto = ip[off]
+            size = (ip[off+1]+2)*4 if proto == 51 else (ip[off+1]+1)*8
+            if off+size > min(total, len(ip)): return None, 'short_extension'
+            off += size
+            proto = next_proto
+        else:
+            return None, 'extension_limit'
+    else:
+        return None, 'unknown_ip_version'
+    if proto != 6: return None, 'non_tcp'
+    if off + 20 > min(total, len(ip)): return None, 'short_tcp'
+    sport, dport, seq, ack = struct.unpack_from('!HHII', ip, off)
+    hlen = (ip[off+12] >> 4)*4
+    if hlen < 20 or off+hlen > min(total, len(ip)): return None, 'invalid_tcp_header'
+    return Packet(src, dst, sport, dport, seq, ack, ip[off+13],
+                  total-off-hlen, min(total, len(ip))-off-hlen, family), None
+
+
+@dataclasses.dataclass(slots=True)
+class Pending:
+    ts: float
+    seq: int
+    port: int
+    last_seen: float
+    retried: bool = False
+
+
+def new_service():
+    return {'packets': 0, 'ipv4_packets': 0, 'ipv6_packets': 0, 'incoming_packets': 0,
+            'outgoing_packets': 0, 'payload_wire_bytes': 0, 'payload_captured_bytes': 0,
+            'syn_attempts_observed': 0, 'syn_retransmissions': 0, 'syn_ack_matched': 0,
+            'syn_ack_unmatched': 0, 'pending_expired': 0, 'pending_evicted': 0,
+            'pending_at_end': 0, 'rst_packets': 0, 'fin_packets': 0,
+            'timing_samples_omitted': 0}
+
+
+def quantiles(samples):
+    if not samples: return None
+    ordered = sorted(samples)
+    return {'n': len(ordered), 'p50': round(statistics.median(ordered), 3),
+            'p95': round(ordered[max(0, math.ceil(len(ordered)*.95)-1)], 3)}
+
+
+class Monitor:
+    """Bounded service aggregation; no source identities or payload in output."""
+    def __init__(self, ports, max_flows=10000, max_samples=4096, pending_timeout=60, local_ips=()):
+        self.ports = set(ports)
+        self.local_ips = {ipaddress.ip_address(a).packed for a in local_ips}
+        self.max_flows, self.max_samples = max_flows, max_samples
+        self.timeout = pending_timeout
+        self.pending = collections.OrderedDict()
+        self.services = {p: new_service() for p in sorted(ports)}
+        self.samples = {p: [] for p in ports}
+        self.stats = {'records': 0, 'capture_truncated_packets': 0, 'captured_bytes': 0,
+                      'wire_bytes': 0, 'decoded_tcp': 0, 'packet_limit_reached': False,
+                      'ignored': collections.Counter(), 'timestamp_regressions': 0,
+                      'peak_pending': 0, 'capture_start': None, 'capture_end': None}
+        self.watermark = None
+
+    def expire(self, now):
+        while self.pending:
+            key, p = next(iter(self.pending.items()))
+            if now-p.last_seen < self.timeout: break
+            self.pending.pop(key)
+            self.services[p.port]['pending_expired'] += 1
+
+    def feed(self, ts, link, frame):
+        s = self.stats
+        s['capture_start'] = ts if s['capture_start'] is None else min(ts, s['capture_start'])
+        s['capture_end'] = ts if s['capture_end'] is None else max(ts, s['capture_end'])
+        if self.watermark is not None and ts < self.watermark:
+            s['timestamp_regressions'] += 1
+        self.watermark = ts if self.watermark is None else max(ts, self.watermark)
+        self.expire(self.watermark)
+        p, reason = decode(link, frame)
+        if p is None:
+            s['ignored'][reason] += 1
+            return
+        s['decoded_tcp'] += 1
+        src_service = p.sport in self.ports and (not self.local_ips or p.src in self.local_ips)
+        dst_service = p.dport in self.ports and (not self.local_ips or p.dst in self.local_ips)
+        if src_service == dst_service:
+            s['ignored']['ambiguous_service' if src_service else 'other_port'] += 1
+            return
+        incoming, port = dst_service, p.dport if dst_service else p.sport
+        m = self.services[port]
+        m['packets'] += 1
+        m[f'ipv{p.family}_packets'] += 1
+        m['incoming_packets' if incoming else 'outgoing_packets'] += 1
+        m['payload_wire_bytes'] += p.payload_wire
+        m['payload_captured_bytes'] += p.payload_captured
+        syn, ack, rst, fin = (bool(p.flags & x) for x in (2, 16, 4, 1))
+        m['rst_packets'] += int(rst)
+        m['fin_packets'] += int(fin)
+        key = (p.src, p.sport, p.dst, p.dport) if incoming else (p.dst, p.dport, p.src, p.sport)
+        if rst:
+            self.pending.pop(key, None)
+            return
+        if incoming and syn and not ack:
+            prev = self.pending.get(key)
+            if prev is not None and prev.seq == p.seq:
+                m['syn_retransmissions'] += 1
+                prev.retried = True
+                prev.last_seen = self.watermark
+                self.pending.move_to_end(key)
+                return
+            if prev is not None:
+                self.pending.pop(key)
+                self.services[prev.port]['pending_evicted'] += 1
+            if len(self.pending) >= self.max_flows:
+                _, evicted = self.pending.popitem(last=False)
+                self.services[evicted.port]['pending_evicted'] += 1
+            self.pending[key] = Pending(ts, p.seq, port, self.watermark)
+            m['syn_attempts_observed'] += 1
+            s['peak_pending'] = max(s['peak_pending'], len(self.pending))
+        elif not incoming and syn and ack:
+            prev = self.pending.get(key)
+            if prev is None or p.ack != (prev.seq+1) % (2**32) or ts < prev.ts:
+                m['syn_ack_unmatched'] += 1
+                return
+            self.pending.pop(key)
+            m['syn_ack_matched'] += 1
+            # This interval is observed at the tap, not network RTT.
+            if not prev.retried and len(self.samples[port]) < self.max_samples:
+                self.samples[port].append((ts-prev.ts)*1000)
+            else:
+                m['timing_samples_omitted'] += 1
+
+    def report(self, capture):
+        pending = collections.Counter(p.port for p in self.pending.values())
+        services = []
+        for port, source in self.services.items():
+            m = dict(source, port=port, pending_at_end=pending[port])
+            m['syn_to_syn_ack_ms'] = quantiles(self.samples[port])
+            services.append(m)
+        s = dict(self.stats, ignored=dict(self.stats['ignored']))
+        warnings = []
+        if s['packet_limit_reached']: warnings.append('packet limit reached; observation may be partial')
+        if s['capture_truncated_packets']: warnings.append('snaplen truncated some packets; wire byte counters are header estimates')
+        if s['timestamp_regressions']: warnings.append('capture timestamps are not monotonic')
+        if capture.get('error'): warnings.append(capture['error'])
+        if capture.get('kernel_drops', 0): warnings.append('tcpdump reported kernel drops')
+        if capture.get('kernel_drop_count_unavailable'): warnings.append('kernel drop count unavailable')
+        if any(m['pending_evicted'] for m in services): warnings.append('pending state limit or tuple reuse caused evictions')
+        if any(m['timing_samples_omitted'] for m in services): warnings.append('latency samples omitted after retransmissions or sample cap')
+        if not any(m['packets'] for m in services): warnings.append('no unambiguous configured service packets observed')
+        return {'schema_version': 2, 'version': VERSION, 'capture': capture, 'stats': s,
+                'services': services, 'warnings': warnings,
+                'observation_status': 'error' if capture.get('error') else ('limited' if warnings else 'observed'),
+                'interpretation': 'Observed TCP transport only; not application availability, identity or SLA. No packet payload is retained.'}
+
+
+def run_stream(stream, mon, max_packets):
+    for ts, link, frame in read_pcap(stream, mon.stats, max_packets):
+        mon.feed(ts, link, frame)
+
+
+def live_capture(args, mon, capture):
+    # No shell, promiscuous mode, DNS, on-disk PCAP, or system configuration changes.
+    filt = 'tcp and (' + ' or '.join(f'port {p}' for p in sorted(set(args.service_port))) + ')'
+    cmd = [args.tcpdump, '-i', args.live, '-p', '-nn', '-U', '-s', str(args.snaplen),
+           '-c', str(args.max_packets), '-w', '-', filt]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    tail = bytearray()
+    timed_out = threading.Event()
+    def drain():
+        while True:
+            chunk = proc.stderr.read(4096)
+            if not chunk: return
+            tail.extend(chunk)
+            if len(tail) > 16384: del tail[:-16384]
+    def stop():
+        if proc.poll() is None:
+            with contextlib.suppress(ProcessLookupError): proc.send_signal(signal.SIGINT)
+    def deadline():
+        timed_out.set()
+        stop()
+    def force_stop():
+        if proc.poll() is None:
+            with contextlib.suppress(ProcessLookupError): proc.kill()
+    thread = threading.Thread(target=drain, daemon=True)
+    thread.start()
+    timer = threading.Timer(args.duration, deadline)
+    killer = threading.Timer(args.duration+3, force_stop)
+    timer.start(); killer.start()
+    try:
+        run_stream(proc.stdout, mon, args.max_packets)
+    finally:
+        timer.cancel(); killer.cancel()
+        if proc.poll() is None: stop()
+        try: proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill(); proc.wait(timeout=3)
+        proc.stdout.close()
+        thread.join(timeout=3)
+        proc.stderr.close()
+        capture['tcpdump_exit_code'] = proc.returncode
+        capture['time_limit_reached'] = timed_out.is_set()
+        # Keep only numeric loss counts, never arbitrary stderr in JSON.
+        import re
+        match = re.search(rb'(\d+) packets? dropped by kernel', tail)
+        if match: capture['kernel_drops'] = int(match.group(1))
+        if proc.returncode != 0:
+            capture['error'] = 'tcpdump exited unsuccessfully or was forcibly stopped'
+        elif not match:
+            capture['kernel_drop_count_unavailable'] = True
+
+
+def atomic_json(path, report):
+    path = Path(path)
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as fp:
+        temp = Path(fp.name)
+        try:
+            json.dump(report, fp, indent=2, ensure_ascii=False, allow_nan=False)
+            fp.write('\n'); fp.flush(); os.fsync(fp.fileno())
+            os.replace(temp, path)
+        finally:
+            with contextlib.suppress(FileNotFoundError): temp.unlink()
+
+
+def bounded(lo, hi):
+    def validate(x):
+        try: val = int(x)
+        except ValueError: raise argparse.ArgumentTypeError('integer required')
+        if not lo <= val <= hi: raise argparse.ArgumentTypeError(f'expected {lo}..{hi}')
+        return val
+    return validate
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog='checker-sentinel monitor', description='Passive TCP service monitor; no firewall actions or identity classification')
+    p.add_argument('pcap', nargs='?', help='classic PCAP file or - (stdin)')
+    p.add_argument('--live', metavar='IFACE')
+    p.add_argument('--service-port', type=bounded(1,65535), action='append', required=True)
+    p.add_argument('--local-ip', type=ipaddress.ip_address, action='append', default=[], help='optional local service address; repeatable')
+    p.add_argument('--duration', type=bounded(1,3600), default=300)
+    p.add_argument('--snaplen', type=bounded(96,4096), default=128)
+    p.add_argument('--max-packets', type=bounded(1,5_000_000), default=100_000)
+    p.add_argument('--max-flows', type=bounded(1,100_000), default=10_000, help='maximum pending TCP handshakes')
+    p.add_argument('--max-samples', type=bounded(1,10_000), default=4096, help='maximum latency samples per port')
+    p.add_argument('--pending-timeout', type=bounded(1,600), default=60)
+    p.add_argument('--tcpdump', default='tcpdump')
+    p.add_argument('--json', dest='json_path')
+    p.add_argument('--version', action='version', version=VERSION)
+    a = p.parse_args(argv)
+    if a.live and a.pcap: p.error('choose either PCAP or --live')
+    if a.json_path and a.pcap and a.pcap != '-':
+        src, dst = Path(a.pcap), Path(a.json_path)
+        if src.resolve() == dst.resolve() or (src.exists() and dst.exists() and os.path.samefile(src, dst)):
+            p.error('report path must differ from input PCAP')
+    if len(set(a.service_port)) > 64: p.error('maximum 64 distinct ports')
+    if a.live and (a.live.startswith('-') or '\x00' in a.live): p.error('invalid interface')
+    mon = Monitor(a.service_port, a.max_flows, a.max_samples, a.pending_timeout, a.local_ip)
+    capture = {'mode': 'live' if a.live else 'offline',
+               'limits': {'max_packets': a.max_packets, 'max_pending_handshakes': a.max_flows,
+                          'max_latency_samples_per_port': a.max_samples, 'pending_timeout_seconds': a.pending_timeout}}
+    if a.live:
+        capture['limits'].update(duration_seconds=a.duration, requested_snaplen=a.snaplen)
+    try:
+        if a.live:
+            live_capture(a, mon, capture)
+        elif a.pcap and a.pcap != '-':
+            with open(a.pcap,'rb') as f: run_stream(f, mon, a.max_packets)
+        else:
+            run_stream(sys.stdin.buffer, mon, a.max_packets)
+    except (CaptureError, OSError, subprocess.SubprocessError) as exc:
+        capture['error'] = str(exc)
+    except KeyboardInterrupt:
+        capture['error'] = 'interrupted by user'
+    capture['stop_reason'] = ('error' if capture.get('error') else
+                              'packet_limit' if mon.stats['packet_limit_reached'] else
+                              'time_limit' if capture.get('time_limit_reached') else 'end_of_stream')
+    report = mon.report(capture)
+    if a.json_path:
+        try: atomic_json(a.json_path, report)
+        except OSError as exc:
+            print(f'Cannot write report: {exc}', file=sys.stderr)
+            return 2
+    print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
+    return 2 if capture.get('error') else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

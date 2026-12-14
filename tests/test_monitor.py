@@ -1,0 +1,146 @@
+import io
+import ipaddress
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from checker_sentinel import service_monitor as m
+
+CLIENT='192.0.2.1'; SERVER='192.0.2.2'; PORT=31337
+
+
+def frame(src=CLIENT,dst=SERVER,sport=40000,dport=PORT,seq=100,ack=0,flags=2,payload=b'',ipv6=False):
+    tcp=struct.pack('!HHIIBBHHH',sport,dport,seq,ack,0x50,flags,1024,0,0)+payload
+    if ipv6:
+        src,dst=ipaddress.ip_address(src).packed,ipaddress.ip_address(dst).packed
+        ip=struct.pack('!IHBB',6<<28,len(tcp),6,64)+src+dst
+        proto=b'\x86\xdd'
+    else:
+        ip=struct.pack('!BBHHHBBH',0x45,0,20+len(tcp),0,0,64,6,0)+ipaddress.ip_address(src).packed+ipaddress.ip_address(dst).packed
+        proto=b'\x08\x00'
+    return b'\x00'*12+proto+ip+tcp
+
+
+def pcap(records, *, endian='<',nano=False,link=1,snap=65535):
+    magic=0xa1b23c4d if nano else 0xa1b2c3d4
+    out=bytearray(struct.pack(endian+'IHHIIII',magic,2,4,0,0,snap,link))
+    for i, record in enumerate(records):
+        data,original = record if isinstance(record,tuple) else (record,len(record))
+        out.extend(struct.pack(endian+'IIII',i,0,len(data),original)+data)
+    return bytes(out)
+
+
+class MonitorTests(unittest.TestCase):
+    def monitor(self,**kwargs): return m.Monitor([PORT],**kwargs)
+    def report(self,mon): return mon.report({'mode':'offline'})
+    def service(self,mon): return self.report(mon)['services'][0]
+    def ingest(self,raw,mon=None,limit=1000):
+        mon=mon or self.monitor(); m.run_stream(io.BytesIO(raw),mon,limit); return mon
+    def reply(self, **kw):
+        return frame(src=SERVER,dst=CLIENT,sport=PORT,dport=40000,seq=200,ack=101,flags=18,**kw)
+    def test_pcap_endian_timestamp_formats(self):
+        for endian in ('<','>'):
+            for nano in (True,False):
+                with self.subTest(endian=endian,nano=nano):
+                    self.assertEqual(self.ingest(pcap([frame()],endian=endian,nano=nano)).stats['decoded_tcp'],1)
+    def test_handshake(self):
+        mon=self.monitor();mon.feed(1,1,frame());mon.feed(1.02,1,self.reply())
+        s=self.service(mon); self.assertEqual(s['syn_attempts_observed'],1);self.assertEqual(s['syn_ack_matched'],1);self.assertEqual(s['syn_to_syn_ack_ms']['p50'],20.0)
+    def test_wrap_ack(self):
+        mon=self.monitor();mon.feed(1,1,frame(seq=0xffffffff));mon.feed(2,1,frame(src=SERVER,dst=CLIENT,sport=PORT,dport=40000,ack=0,flags=18))
+        self.assertEqual(self.service(mon)['syn_ack_matched'],1)
+    def test_bad_ack(self):
+        mon=self.monitor();mon.feed(1,1,frame());mon.feed(2,1,frame(src=SERVER,dst=CLIENT,sport=PORT,dport=40000,ack=999,flags=18))
+        s=self.service(mon);self.assertEqual(s['syn_ack_unmatched'],1);self.assertEqual(s['pending_at_end'],1)
+    def test_retransmission_no_timing(self):
+        mon=self.monitor();mon.feed(1,1,frame());mon.feed(2,1,frame());mon.feed(3,1,self.reply())
+        s=self.service(mon);self.assertEqual(s['syn_retransmissions'],1);self.assertIsNone(s['syn_to_syn_ack_ms'])
+    def test_reset(self):
+        mon=self.monitor();mon.feed(1,1,frame());mon.feed(2,1,frame(flags=4));self.assertEqual(self.service(mon)['pending_at_end'],0);self.assertEqual(self.service(mon)['rst_packets'],1)
+    def test_flow_limit(self):
+        mon=self.monitor(max_flows=3)
+        for i in range(100):mon.feed(i/100,1,frame(sport=40000+i))
+        self.assertEqual(mon.stats['peak_pending'],3);self.assertEqual(self.service(mon)['pending_evicted'],97)
+    def test_expire(self):
+        mon=self.monitor(pending_timeout=2);mon.feed(1,1,frame());mon.feed(4,1,frame(sport=40001));self.assertEqual(self.service(mon)['pending_expired'],1)
+    def test_tuple_reuse(self):
+        mon=self.monitor();mon.feed(1,1,frame());mon.feed(2,1,frame(seq=900));self.assertEqual(self.service(mon)['syn_attempts_observed'],2);self.assertEqual(self.service(mon)['pending_evicted'],1)
+    def test_non_monotonic_time(self):
+        mon=self.monitor();mon.feed(3,1,frame());mon.feed(2,1,self.reply());self.assertEqual(mon.stats['timestamp_regressions'],1);self.assertIsNone(self.service(mon)['syn_to_syn_ack_ms'])
+    def test_other_port(self):
+        mon=self.ingest(pcap([frame(dport=80)]));self.assertEqual(self.service(mon)['packets'],0);self.assertEqual(mon.stats['ignored']['other_port'],1)
+    def test_ambiguous_port(self):
+        mon=self.ingest(pcap([frame(sport=PORT)]));self.assertEqual(mon.stats['ignored']['ambiguous_service'],1)
+    def test_local_ip_resolves_ambiguity(self):
+        mon=self.monitor(local_ips=[ipaddress.ip_address(SERVER)]);mon.feed(1,1,frame(sport=PORT));self.assertEqual(self.service(mon)['incoming_packets'],1)
+    def test_ipv6(self):
+        packet=frame(src='2001:db8::1',dst='2001:db8::2',ipv6=True)
+        self.assertEqual(self.service(self.ingest(pcap([packet])))['ipv6_packets'],1)
+    def test_ipv6_extension(self):
+        f=bytearray(frame(src='2001:db8::1',dst='2001:db8::2',ipv6=True)); f[18:20]=struct.pack('!H',28);f[20]=0;f[54:54]=bytes([6,0])+b'\x00'*6
+        self.assertEqual(self.service(self.ingest(pcap([bytes(f)])))['ipv6_packets'],1)
+    def test_vlan_and_cooked(self):
+        f=frame(); vlan=f[:12]+b'\x81\x00\x00\x01'+f[12:];sll=b'\x00'*14+b'\x08\x00'+f[14:];sll2=b'\x08\x00'+b'\x00'*18+f[14:]
+        for link,data in ((1,vlan),(113,sll),(276,sll2),(101,f[14:]),(0,b'\x02\x00\x00\x00'+f[14:])):
+            with self.subTest(link=link):self.assertEqual(self.ingest(pcap([data],link=link)).stats['decoded_tcp'],1)
+    def test_short_loopback(self):
+        self.assertEqual(self.ingest(pcap([b'\0'*4],link=0)).stats['decoded_tcp'],0)
+    def test_fragment(self):
+        f=bytearray(frame());f[20:22]=b'\x20\x00';self.assertEqual(self.ingest(pcap([bytes(f)])).stats['ignored']['fragment'],1)
+    def test_snaplen_truncation(self):
+        f=frame(payload=b'secret'*100);mon=self.ingest(pcap([(f[:64],len(f))],snap=64));s=self.service(mon)
+        self.assertEqual(mon.stats['capture_truncated_packets'],1);self.assertEqual(s['payload_wire_bytes'],600);self.assertEqual(s['payload_captured_bytes'],10)
+        self.assertNotIn('secret',json.dumps(self.report(mon)));self.assertNotIn(CLIENT,json.dumps(self.report(mon)))
+    def test_short_tcp(self):
+        f=frame();mon=self.ingest(pcap([(f[:40],len(f))]));self.assertEqual(mon.stats['ignored']['short_tcp'],1)
+    def test_malformed_pcap(self):
+        raw=pcap([])
+        for bad in (b'',raw+b'abc',raw+struct.pack('<IIII',0,0,0xffffffff,0xffffffff),pcap([frame()])[:-1],raw+struct.pack('<IIII',0,1000000,0,0)):
+            with self.subTest(length=len(bad)),self.assertRaises(m.CaptureError):self.ingest(bad)
+    def test_bad_linktype(self):
+        with self.assertRaises(m.CaptureError):self.ingest(pcap([],link=500))
+    def test_packet_limit(self):
+        mon=self.ingest(pcap([frame()]*5),limit=2);self.assertTrue(mon.stats['packet_limit_reached']);self.assertEqual(mon.stats['records'],2)
+    def test_sample_limit(self):
+        mon=self.monitor(max_samples=1)
+        for i in range(2):mon.feed(i*2,1,frame());mon.feed(i*2+1,1,self.reply())
+        s=self.service(mon);self.assertEqual(s['syn_to_syn_ack_ms']['n'],1);self.assertEqual(s['timing_samples_omitted'],1)
+    def test_atomic_json(self):
+        with tempfile.TemporaryDirectory() as td:
+            out=Path(td)/'report.json';m.atomic_json(out,{'ok':True});self.assertTrue(json.loads(out.read_text())['ok']);self.assertEqual(len(list(Path(td).iterdir())),1)
+    def test_cli_partial_report_on_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            src=Path(td)/'bad.pcap';src.write_bytes(pcap([frame()])+b'a');out=Path(td)/'report.json'
+            run=subprocess.run([sys.executable,m.__file__,str(src),'--service-port',str(PORT),'--json',str(out)],capture_output=True,timeout=5)
+            self.assertEqual(run.returncode,2);self.assertIn('error',json.loads(out.read_text())['capture'])
+    def test_invalid_cli_and_no_firewall_option(self):
+        for opt in (['--service-port','0'],['--service-port',str(PORT),'--max-flows','0'],['--service-port',str(PORT),'--nft']):
+            run=subprocess.run([sys.executable,m.__file__,*opt],capture_output=True,timeout=5);self.assertEqual(run.returncode,2)
+    def test_no_overwrite_input(self):
+        with tempfile.TemporaryDirectory() as td:
+            src=Path(td)/'capture.pcap'; raw=pcap([frame()]);src.write_bytes(raw)
+            run=subprocess.run([sys.executable,m.__file__,str(src),'--service-port',str(PORT),'--json',str(src)],capture_output=True,timeout=5)
+            self.assertEqual(run.returncode,2);self.assertEqual(src.read_bytes(),raw)
+    def test_missing_tcpdump(self):
+        run=subprocess.run([sys.executable,m.__file__,'--live','dummy','--service-port',str(PORT),'--tcpdump','/nonexistent/tcpdump'],capture_output=True,timeout=5)
+        self.assertEqual(run.returncode,2);self.assertEqual(json.loads(run.stdout)['observation_status'],'error')
+    @unittest.skipUnless(os.name=='posix','POSIX executable stub required')
+    def test_live_stub_drains_stderr(self):
+        with tempfile.TemporaryDirectory() as td:
+            stub=Path(td)/'tcpdump';stub.write_text('#!/usr/bin/env python3\nimport sys\nsys.stderr.buffer.write(b"x"*200000+b"\\n3 packets dropped by kernel\\n");sys.stderr.flush()\nsys.stdout.buffer.write('+repr(pcap([frame()]))+');sys.stdout.flush()\n');stub.chmod(0o700)
+            run=subprocess.run([sys.executable,m.__file__,'--live','dummy','--service-port',str(PORT),'--tcpdump',str(stub),'--duration','3'],capture_output=True,timeout=8)
+            self.assertEqual(run.returncode,0,run.stderr);report=json.loads(run.stdout);self.assertEqual(report['capture']['kernel_drops'],3);self.assertEqual(report['stats']['records'],1)
+    @unittest.skipUnless(os.name=='posix','POSIX executable stub required')
+    def test_live_timeout_stops_unresponsive_child(self):
+        with tempfile.TemporaryDirectory() as td:
+            stub=Path(td)/'tcpdump';stub.write_text('#!/usr/bin/env python3\nimport sys,signal,time\nsignal.signal(signal.SIGINT,signal.SIG_IGN)\nsys.stdout.buffer.write('+repr(pcap([]))+');sys.stdout.flush()\ntime.sleep(30)\n');stub.chmod(0o700)
+            run=subprocess.run([sys.executable,m.__file__,'--live','dummy','--service-port',str(PORT),'--tcpdump',str(stub),'--duration','1'],capture_output=True,timeout=9)
+            self.assertEqual(run.returncode,2);self.assertTrue(json.loads(run.stdout)['capture']['time_limit_reached'])
+
+if __name__=='__main__':unittest.main()

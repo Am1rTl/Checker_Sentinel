@@ -1,0 +1,10 @@
+/Checker_Sentinel_CLI_3.1.0.zip
+__pycache__/
+*.egg-info/
+/build/
+/dist/
+/.venv/
+/demo/
+*.pcap
+*.pcapng
+*.stats.json

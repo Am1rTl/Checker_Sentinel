@@ -1,0 +1,59 @@
+{
+  "schema_version": 2,
+  "version": "2.0.0",
+  "capture": {
+    "mode": "offline",
+    "limits": {
+      "max_packets": 100000,
+      "max_pending_handshakes": 10000,
+      "max_latency_samples_per_port": 4096,
+      "pending_timeout_seconds": 60
+    },
+    "stop_reason": "end_of_stream"
+  },
+  "stats": {
+    "records": 1800,
+    "capture_truncated_packets": 0,
+    "captured_bytes": 97200,
+    "wire_bytes": 97200,
+    "decoded_tcp": 1800,
+    "packet_limit_reached": false,
+    "ignored": {},
+    "timestamp_regressions": 0,
+    "peak_pending": 121,
+    "capture_start": 1700000000.0,
+    "capture_end": 1700000099.95,
+    "linktype": 1,
+    "snaplen": 128
+  },
+  "services": [
+    {
+      "packets": 1800,
+      "ipv4_packets": 1800,
+      "ipv6_packets": 0,
+      "incoming_packets": 1000,
+      "outgoing_packets": 800,
+      "payload_wire_bytes": 0,
+      "payload_captured_bytes": 0,
+      "syn_attempts_observed": 1000,
+      "syn_retransmissions": 0,
+      "syn_ack_matched": 686,
+      "syn_ack_unmatched": 0,
+      "pending_expired": 80,
+      "pending_evicted": 0,
+      "pending_at_end": 120,
+      "rst_packets": 114,
+      "fin_packets": 0,
+      "timing_samples_omitted": 0,
+      "port": 31337,
+      "syn_to_syn_ack_ms": {
+        "n": 686,
+        "p50": 50.0,
+        "p95": 50.0
+      }
+    }
+  ],
+  "warnings": [],
+  "observation_status": "observed",
+  "interpretation": "Observed TCP transport only; not application availability, identity or SLA. No packet payload is retained."
+}
