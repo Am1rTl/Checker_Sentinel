@@ -59,6 +59,26 @@ class ControlsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.controls.change(dict(request, port=port))
 
+    def test_threshold_history_remains_visible_after_an_empty_window(self):
+        for i in range(30):
+            self.monitor.feed(i / 10, 1, frame('192.0.2.5', str(self.local), 40000+i, 8080))
+        report = self.monitor.report({'mode': 'live'})
+        self.controls.publish(report)
+        idle = self.monitor.report({'mode': 'live'})
+        idle['packet_log']['indicators'] = []
+        self.controls.publish(idle)
+
+        state = self.controls.state()
+        self.assertEqual(state['candidates'], {})
+        self.assertEqual(len(state['recent_thresholds']), 1)
+        window, = state['recent_thresholds']
+        self.assertEqual(window['interface'], 'eth0')
+        self.assertEqual(window['indicators'], report['packet_log']['indicators'])
+
+        for _ in range(11):
+            self.controls.publish(idle)
+        self.assertEqual(self.controls.state()['recent_thresholds'], [])
+
     def test_single_reset_is_diagnostic(self):
         self.monitor.feed(1, 1, frame('192.0.2.5', str(self.local), 44000, 8080, flags=4))
         report = self.monitor.report({'mode': 'live'})

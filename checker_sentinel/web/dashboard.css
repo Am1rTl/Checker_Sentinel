@@ -143,6 +143,7 @@ select, input, button {
   font-size: 13px;
 }
 .empty-state { color: var(--muted); padding: 18px; }
+#signal-history > summary { cursor: pointer; padding: 12px 15px; }
 button { cursor: pointer; color: var(--accent); }
 button:hover { border-color: var(--accent); }
 button.block { color: var(--danger); }

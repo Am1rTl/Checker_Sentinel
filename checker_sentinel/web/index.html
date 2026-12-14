@@ -80,6 +80,15 @@
           </table>
         </div>
         <p id="signal-empty" class="empty-state">Ожидаем данные захвата.</p>
+        <details id="signal-history" hidden>
+          <summary id="signal-history-title">Недавние превышения порогов</summary>
+          <div class="table-scroll">
+            <table>
+              <thead><tr><th>Время окна</th><th>Интерфейс</th><th>Источник</th><th>Сервис</th><th>Признак</th><th>События / порог</th></tr></thead>
+              <tbody id="signal-history-rows"></tbody>
+            </table>
+          </div>
+        </details>
       </div>
       <dialog id="block-confirm">
         <form id="block-form">

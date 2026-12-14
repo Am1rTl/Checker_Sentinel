@@ -390,7 +390,7 @@ function blockButton(item, id, action) {
     const target = endpoint({address: item.destination, port: item.port});
     const reason = lookup(packetSignals, item.signal, 'TCP') + ' · ' + item.count + ' / ' + item.threshold;
     get('block-detail').textContent = reason + '. ' + (blocking
-      ? 'На 60 секунд отклонить новые TCP-подключения с ' + item.source + ' к ' + target + '? Это затронет всех клиентов за этим IP.'
+      ? 'На 60 секунд отклонить все новые TCP-подключения с ' + item.source + ' к ' + target + '? Это затронет всех клиентов за этим IP.'
       : 'Разрешить новые подключения с ' + item.source + ' к ' + target + '?');
     get('apply-block').textContent = label;
     get('operator-key').value = '';
@@ -472,6 +472,21 @@ function renderIndicators(monitors, controls) {
   get('signal-rows').replaceChildren(...rows);
   get('signal-empty').hidden = rows.length > 0;
   get('signal-empty').textContent = 'Нет входящих SYN, сбросов или повторов для обнаруженных сервисов за окно.';
+
+  const history = records(controls?.recent_thresholds);
+  get('signal-history').hidden = history.length === 0;
+  get('signal-history-title').textContent = 'Недавние превышения порогов · окон с событиями ' + history.length;
+  get('signal-history-rows').replaceChildren(...history.flatMap(entry =>
+    records(entry.indicators).map(item => {
+      const row = node('tr');
+      const time = node('td');
+      time.append(stamp(entry.updated_at));
+      row.append(time, textCell(entry.interface ?? '—', 'mono'), textCell(item.source, 'mono'),
+        textCell(endpoint({address: item.destination, port: item.port}), 'mono'),
+        textCell(lookup(packetSignals, item.signal, 'TCP')), textCell(item.count + ' / ' + item.threshold));
+      return row;
+    })
+  ));
 }
 
 function updatePacketLogs(monitorReports) {

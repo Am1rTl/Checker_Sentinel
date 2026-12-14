@@ -6,6 +6,7 @@ import socket
 import subprocess
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 
 from .auto_scope import interface_addresses
@@ -73,6 +74,7 @@ class WatchControls:
         self.window = None
         self.candidates = {}
         self.pending = {}
+        self.recent_thresholds = deque(maxlen=12)
         self.blocks = TemporaryBlocks()
 
     def interfaces(self):
@@ -89,8 +91,16 @@ class WatchControls:
             self.candidates.clear()
             self.pending = {key: pair for key, pair in self.pending.items()
                             if pair[0] > self.window}
-            for item in report.get('packet_log', {}).get('indicators', []):
-                if item['eligible'] and item['port'] in self.allowed:
+            scope = report['capture'].get('scope', {})
+            exceeded = [item for item in report.get('packet_log', {}).get('indicators', []) if item['eligible']]
+            self.recent_thresholds.appendleft({
+                'updated_at': report['updated_at'],
+                'interface': scope.get('interface'),
+                'port': scope.get('selected_port'),
+                'indicators': exceeded,
+            })
+            for item in exceeded:
+                if item['port'] in self.allowed:
                     ident = secrets.token_hex(12)
                     self.candidates[ident] = item
                     self.pending[ident] = (self.window + 60, item)
@@ -105,6 +115,7 @@ class WatchControls:
             return dict(interfaces=self.interfaces(), interface=self.interface, port=self.port,
                         allow_ports=sorted(self.allowed),
                         candidates=self.candidates.copy() if current else {},
+                        recent_thresholds=[entry for entry in self.recent_thresholds if entry['indicators']],
                         active=[dict(id=key, remaining=math.ceil(entry['until'] - now), **entry['item'])
                                 for key, entry in self.blocks.active.items()])
 
